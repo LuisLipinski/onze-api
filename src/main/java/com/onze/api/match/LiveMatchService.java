@@ -120,6 +120,10 @@ public class LiveMatchService {
             List<TeamIdentityNameRequest> teamNames) {
         FootballMatch match = managedMatch(authenticatedUserId, matchId);
         if (match.getStatus() != MatchStatus.SCHEDULED) throw new InvalidLiveMatchTransitionException();
+        MatchPlayerAvailability.requireAvailable(matchId, assignmentRepository
+                .findAllByMatchIdOrderByTeamNumberAscCreatedAtAsc(matchId).stream()
+                .filter(player -> player.getParticipantType() == TeamParticipantType.MEMBER)
+                .map(MatchTeamAssignment::getParticipantId).toList(), userRepository, assignmentRepository);
         teamIdentityService.snapshotForStart(match, teamNames);
         Instant now = Instant.now(clock);
         match.start(now);

@@ -15,6 +15,13 @@ public interface MatchTeamAssignmentRepository extends JpaRepository<MatchTeamAs
     Optional<MatchTeamAssignment> findByIdAndMatchId(UUID id, UUID matchId);
     long countByMatchId(UUID matchId);
 
+    @Query("select distinct assignment.participantId from MatchTeamAssignment assignment, FootballMatch match "
+            + "where assignment.matchId = match.id and match.status = com.onze.api.match.MatchStatus.IN_PROGRESS "
+            + "and assignment.matchId <> :matchId and assignment.participantType = com.onze.api.match.TeamParticipantType.MEMBER "
+            + "and assignment.participantId in :userIds")
+    List<UUID> findBusyMemberIds(@Param("userIds") Collection<UUID> userIds,
+            @Param("matchId") UUID matchId);
+
     List<MatchTeamAssignment> findAllByMatchIdInAndParticipantTypeOrderByMatchIdAscTeamNumberAscCreatedAtAsc(
             Collection<UUID> matchIds,
             TeamParticipantType participantType);

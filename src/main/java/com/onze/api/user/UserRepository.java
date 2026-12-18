@@ -2,6 +2,8 @@ package com.onze.api.user;
 
 import java.util.Optional;
 import java.util.UUID;
+import java.util.List;
+import java.util.Collection;
 
 import jakarta.persistence.LockModeType;
 
@@ -11,6 +13,10 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 public interface UserRepository extends JpaRepository<User, UUID> {
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select u from User u where u.id in :ids order by u.id")
+    List<User> lockPlayersForMatchStart(@Param("ids") Collection<UUID> ids);
 
     Optional<User> findByEmailIgnoreCase(String email);
 

@@ -72,6 +72,12 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
         MatchMinimumPlayerDecisionController.class, PushDeviceController.class})
 public class MatchExceptionHandler {
 
+    @ExceptionHandler(MatchPlayerAvailability.PlayerAlreadyPlayingException.class)
+    ResponseEntity<ApiErrorResponse> playerAlreadyPlaying(MatchPlayerAvailability.PlayerAlreadyPlayingException exception) {
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(new ApiErrorResponse("PLAYER_ALREADY_IN_LIVE_MATCH", exception.getMessage()));
+    }
+
     @ExceptionHandler(MatchWaitlistService.WaitlistConflictException.class)
     ResponseEntity<ApiErrorResponse> waitlistConflict(MatchWaitlistService.WaitlistConflictException exception) {
         return ResponseEntity.status(HttpStatus.CONFLICT)

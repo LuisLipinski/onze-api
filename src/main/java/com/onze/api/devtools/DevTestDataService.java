@@ -83,7 +83,7 @@ public class DevTestDataService {
     public StatusResponse status(String authenticatedUserId, UUID matchId) {
         FootballMatch match = requireMatch(matchId);
         requireTestDataPermission(authenticatedUserId, match.getGroupId());
-        List<TestMember> testMembers = testMembers(match.getGroupId());
+        List<TestMember> testMembers = testMembersForMatch(match.getGroupId(), matchId);
         Set<UUID> testUserIds = testUserIds(testMembers);
         int going = (int) attendanceRepository.findAllByMatchIdOrderByCreatedAtAsc(matchId).stream()
                 .filter(attendance -> attendance.getStatus() == AttendanceStatus.GOING)
@@ -114,15 +114,11 @@ public class DevTestDataService {
         if (match.getStatus() != MatchStatus.SCHEDULED) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "O jogo não está agendado.");
         }
-        List<TestMember> preserved = removeUnusedTestPlayers(match.getGroupId(), matchId);
+        removeUnusedTestPlayers(match.getGroupId(), matchId);
+        UUID generationId = UUID.randomUUID();
 
         for (int number = 1; number <= requestedCount; number++) {
-            String email = testEmail(match.getGroupId(), number);
-            if (preserved.stream().anyMatch(existing -> existing.user().getEmail().equals(email))) {
-                // A lineup is a match snapshot. Replacing this account would erase another game's player.
-                reused++;
-                continue;
-            }
+            String email = testEmail(match.getGroupId(), number).replace(TEST_EMAIL_DOMAIN, "-" + generationId + TEST_EMAIL_DOMAIN);
             User user = userRepository.save(new User(
                     email,
                     passwordEncoder.encode(UUID.randomUUID().toString()),
@@ -131,13 +127,15 @@ public class DevTestDataService {
                     match.getGroupId(), user.getId(), GroupRole.MEMBER));
             applyProfile(member, DevTestDataScenarioPolicy.profile(
                     number, idealPlayers, match.getModality(), DevTestDataScenario.BALANCED));
+            attendanceRepository.save(new MatchAttendance(
+                    matchId, user.getId(), AttendanceStatus.PENDING, match.getPaymentAmount()));
             created++;
         }
 
         return new GeneratePlayersResponse(
                 created,
                 reused,
-                testMembers(match.getGroupId()).size());
+                testMembersForMatch(match.getGroupId(), matchId).size());
     }
 
     @Transactional
@@ -147,7 +145,7 @@ public class DevTestDataService {
             DevTestDataScenario scenario) {
         FootballMatch match = requireMatch(matchId);
         requireTestDataPermission(authenticatedUserId, match.getGroupId());
-        List<TestMember> testMembers = testMembers(match.getGroupId());
+        List<TestMember> testMembers = testMembersForMatch(match.getGroupId(), matchId);
         int idealPlayers = idealPlayers(match);
 
         for (int index = 0; index < testMembers.size(); index++) {
@@ -169,7 +167,7 @@ public class DevTestDataService {
     public MatchAttendanceResponse addToMatch(String authenticatedUserId, UUID matchId) {
         FootballMatch match = requireScheduledMatch(matchId);
         requireTestDataPermission(authenticatedUserId, match.getGroupId());
-        List<TestMember> testMembers = testMembers(match.getGroupId());
+        List<TestMember> testMembers = testMembersForMatch(match.getGroupId(), matchId);
         long occupied = capacityService.occupiedSpots(matchId);
         int added = 0;
         int alreadyGoing = 0;
@@ -223,7 +221,7 @@ public class DevTestDataService {
     public MatchAttendanceResponse removeFromMatch(String authenticatedUserId, UUID matchId) {
         FootballMatch match = requireMatch(matchId);
         requireTestDataPermission(authenticatedUserId, match.getGroupId());
-        Set<UUID> testUserIds = testUserIds(testMembers(match.getGroupId()));
+        Set<UUID> testUserIds = testUserIds(testMembersForMatch(match.getGroupId(), matchId));
         int removed = 0;
 
         for (MatchAttendance attendance : attendanceRepository.findAllByMatchIdOrderByCreatedAtAsc(matchId)) {
@@ -274,12 +272,15 @@ public class DevTestDataService {
                 .toList());
     }
 
-    private List<TestMember> removeUnusedTestPlayers(UUID groupId, UUID matchId) {
-        List<TestMember> existing = testMembers(groupId);
-        if (existing.isEmpty()) return List.of();
+    private void removeUnusedTestPlayers(UUID groupId, UUID matchId) {
+        List<TestMember> existing = testMembersForMatch(groupId, matchId);
+        if (existing.isEmpty()) return;
         List<UUID> userIds = existing.stream().map(item -> item.user().getId()).toList();
         Set<UUID> referenced = new HashSet<>(teamAssignmentRepository.findParticipantIdsAssignedOutsideMatch(
                 TeamParticipantType.MEMBER, userIds, matchId));
+        referenced.addAll(attendanceRepository.findUserIdsInOtherMatches(userIds, matchId));
+        teamAssignmentRepository.deleteAllByMatchId(matchId);
+        attendanceRepository.deleteAllByMatchIdAndUserIdIn(matchId, userIds);
         List<User> unused = existing.stream().map(TestMember::user)
                 .filter(user -> !referenced.contains(user.getId())).toList();
         if (!unused.isEmpty()) {
@@ -288,7 +289,7 @@ public class DevTestDataService {
             userRepository.deleteAllInBatch(unused);
             userRepository.flush();
         }
-        return existing.stream().filter(item -> referenced.contains(item.user().getId())).toList();
+
     }
 
     private int idealPlayers(FootballMatch match) {
@@ -296,6 +297,12 @@ public class DevTestDataService {
                 ? match.getTeamCount()
                 : 1;
         return match.getModality().playersPerTeam() * sides;
+    }
+
+    private List<TestMember> testMembersForMatch(UUID groupId, UUID matchId) {
+        Set<UUID> participants = attendanceRepository.findAllByMatchIdOrderByCreatedAtAsc(matchId).stream()
+                .map(MatchAttendance::getUserId).collect(java.util.stream.Collectors.toSet());
+        return testMembers(groupId).stream().filter(member -> participants.contains(member.user().getId())).toList();
     }
 
     private List<TestMember> testMembers(UUID groupId) {
