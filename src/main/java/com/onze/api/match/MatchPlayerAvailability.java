@@ -21,12 +21,14 @@ final class MatchPlayerAvailability {
         if (busy.isEmpty()) return;
         String names = players.stream().filter(player -> busy.contains(player.getId()))
                 .map(User::getDisplayName).collect(Collectors.joining(", "));
-        throw new PlayerAlreadyPlayingException(names.isBlank() ? "Jogador indisponível" : names);
+        throw new PlayerAlreadyPlayingException(names.isBlank() ? "Jogador indisponível" : names, busy.size());
     }
 
     static final class PlayerAlreadyPlayingException extends RuntimeException {
-        PlayerAlreadyPlayingException(String names) {
-            super(names + ": já está em outra partida em andamento. Remova da escalação deste jogo para continuar.");
+        PlayerAlreadyPlayingException(String names, int count) {
+            super((count == 1 ? "O jogador " : "Os jogadores ") + names
+                    + (count == 1 ? " já está" : " já estão")
+                    + " em outro jogo em andamento. Remova da escalação deste jogo para continuar.");
         }
     }
 }
