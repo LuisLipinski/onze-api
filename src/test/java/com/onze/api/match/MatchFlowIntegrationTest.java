@@ -1967,7 +1967,8 @@ class MatchFlowIntegrationTest extends IntegrationTestSupport {
                         .header(HttpHeaders.AUTHORIZATION, bearer(owner)).contentType(MediaType.APPLICATION_JSON)
                         .content("{\"scorerAssignmentId\":\"" + scorer + "\",\"penalty\":false}"))
                 .andExpect(status().isCreated());
-        mockMvc.perform(put("/api/matches/{id}/live/finish", first.id())
+        jdbcTemplate.update("update match_periods set started_at = now() - interval '21 minutes' where match_id = ?", first.id());
+        mockMvc.perform(put("/api/matches/{id}/live/period/finish", first.id())
                         .header(HttpHeaders.AUTHORIZATION, bearer(owner))).andExpect(status().isOk());
         mockMvc.perform(put("/api/matches/{id}/live/start", second.id())
                         .header(HttpHeaders.AUTHORIZATION, bearer(owner)))
