@@ -58,6 +58,7 @@ public class PlayerCreditService {
                         groupId,
                         MatchStatus.SCHEDULED,
                         now);
+        boolean earlierEligibleMatchFound = false;
         for (FootballMatch candidate : upcoming) {
             if (!candidate.isSignupOpen(now)) {
                 continue;
@@ -65,10 +66,26 @@ public class PlayerCreditService {
             MatchAttendance attendance = attendanceRepository
                     .findByMatchIdAndUserId(candidate.getId(), userId)
                     .orElse(null);
+            if (!MatchPaymentPolicy.requiresPayment(candidate, attendance)) {
+                continue;
+            }
             if (attendance != null
                     && attendance.hasActiveCredit()
                     && !attendance.isCreditConsumed()) {
-                return;
+                if (!earlierEligibleMatchFound) {
+                    return;
+                }
+                attendance.releaseCredit(now);
+                attendance.restorePaymentObligation(candidate.getPaymentAmount());
+                break;
+            }
+            if (attendance == null
+                    || (attendance.getStatus() != AttendanceStatus.NOT_GOING
+                            && attendance.getStatus() != AttendanceStatus.WAITLISTED
+                            && !attendance.hasActiveCredit()
+                            && attendance.getPaymentStatus() != PaymentStatus.PAID
+                            && attendance.getPaymentStatus() != PaymentStatus.REPORTED)) {
+                earlierEligibleMatchFound = true;
             }
         }
 
@@ -79,8 +96,12 @@ public class PlayerCreditService {
             MatchAttendance attendance = attendanceRepository
                     .findByMatchIdAndUserId(candidate.getId(), userId)
                     .orElse(null);
+            if (!MatchPaymentPolicy.requiresPayment(candidate, attendance)) {
+                continue;
+            }
             if (attendance != null
                     && (attendance.getStatus() == AttendanceStatus.NOT_GOING
+                            || attendance.getStatus() == AttendanceStatus.WAITLISTED
                             || attendance.hasActiveCredit()
                             || attendance.getPaymentStatus() == PaymentStatus.PAID
                             || attendance.getPaymentStatus() == PaymentStatus.REPORTED)) {
@@ -91,11 +112,12 @@ public class PlayerCreditService {
                         candidate.getId(),
                         userId,
                         AttendanceStatus.PENDING,
-                        candidate.getPaymentAmount()));
+                        MatchPaymentPolicy.effectiveAmount(candidate, null)));
             }
 
-            BigDecimal amount = credit.getBalance().min(candidate.getPaymentAmount());
-            attendance.reserveCredit(amount, candidate.getPaymentAmount(), now);
+            BigDecimal paymentAmount = MatchPaymentPolicy.effectiveAmount(candidate, attendance);
+            BigDecimal amount = credit.getBalance().min(paymentAmount);
+            attendance.reserveCredit(amount, paymentAmount, now);
             if (attendance.getStatus() == AttendanceStatus.GOING) {
                 credit.consume(amount);
                 attendance.consumeCredit(now);

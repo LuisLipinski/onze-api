@@ -11,6 +11,8 @@ import java.util.UUID;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Digits;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
@@ -67,7 +69,44 @@ public final class GroupModels {
             String displayName,
             GroupRole role,
             Set<GroupAdminPermission> permissions,
-            boolean currentUser) {
+            boolean currentUser,
+            PlayerPosition primaryPosition,
+            PlayerPosition secondaryPosition,
+            List<PlayerPosition> positions,
+            boolean canPlayGoalkeeper,
+            DominantFoot dominantFoot,
+            Integer technicalLevel,
+            boolean sportsProfileComplete) {
+    }
+
+    public record SportsProfileResponse(
+            UUID membershipId,
+            UUID userId,
+            String displayName,
+            PlayerPosition primaryPosition,
+            PlayerPosition secondaryPosition,
+            List<PlayerPosition> positions,
+            boolean canPlayGoalkeeper,
+            DominantFoot dominantFoot,
+            Integer technicalLevel,
+            boolean complete) {
+    }
+
+    public record UpdateOwnSportsProfileRequest(
+            PlayerPosition primaryPosition,
+            PlayerPosition secondaryPosition,
+            @Size(max = 2) List<@NotNull PlayerPosition> positions,
+            @NotNull Boolean canPlayGoalkeeper,
+            @NotNull DominantFoot dominantFoot) {
+    }
+
+    public record UpdateMemberSportsProfileRequest(
+            PlayerPosition primaryPosition,
+            PlayerPosition secondaryPosition,
+            @Size(max = 2) List<@NotNull PlayerPosition> positions,
+            @NotNull Boolean canPlayGoalkeeper,
+            @NotNull DominantFoot dominantFoot,
+            @Min(1) @Max(5) Integer technicalLevel) {
     }
 
     public record UpdateAdminPermissionsRequest(
@@ -78,6 +117,4 @@ public final class GroupModels {
             @NotNull UUID replacementMemberId) {
     }
 
-    public record ErrorResponse(String code, String message) {
-    }
 }

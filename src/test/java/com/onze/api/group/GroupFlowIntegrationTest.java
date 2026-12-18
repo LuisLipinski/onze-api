@@ -1,5 +1,6 @@
 package com.onze.api.group;
 
+import com.onze.api.IntegrationTestSupport;
 import com.onze.api.auth.AuthModels.AuthResponse;
 import com.onze.api.auth.PasswordResetCodeRepository;
 import com.onze.api.group.GroupModels.GroupResponse;
@@ -9,15 +10,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.web.servlet.MockMvc;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
-import org.testcontainers.postgresql.PostgreSQLContainer;
 
 import tools.jackson.databind.json.JsonMapper;
 
@@ -29,20 +26,12 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@Testcontainers
 @SpringBootTest(properties = {
         "security.jwt.secret=onze-group-integration-secret-with-at-least-32-bytes",
         "security.jwt.issuer=onze-api-group-integration-test"
 })
 @AutoConfigureMockMvc
-class GroupFlowIntegrationTest {
-
-    @Container
-    @ServiceConnection
-    static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:18-alpine")
-            .withDatabaseName("onze_group_test")
-            .withUsername("onze")
-            .withPassword("onze");
+class GroupFlowIntegrationTest extends IntegrationTestSupport {
 
     @Autowired
     private MockMvc mockMvc;
@@ -235,10 +224,12 @@ class GroupFlowIntegrationTest {
         mockMvc.perform(post("/api/groups")
                         .header(HttpHeaders.AUTHORIZATION, bearer(creator))
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
+                .content("""
                                 {"name": "   "}
                                 """))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.message").value("Verifique os dados informados."));
 
         assertThat(groupRepository.count()).isZero();
     }
@@ -260,6 +251,41 @@ class GroupFlowIntegrationTest {
 
         mockMvc.perform(post("/api/groups/{groupId}/invite", group.id())
                         .header(HttpHeaders.AUTHORIZATION, bearer(anotherUser)))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("GROUP_ACCESS_DENIED"));
+    }
+
+    @Test
+    void shouldExposeEmptyStatisticsToGroupMembersAndBlockOutsiders() throws Exception {
+        AuthResponse creator = register("statistics-creator@example.com", "Jogadora Principal");
+        AuthResponse outsider = register("statistics-outsider@example.com", "Pessoa de Fora");
+        GroupResponse group = createGroup(creator, "Pelada com estatísticas");
+
+        mockMvc.perform(get("/api/groups/{groupId}/statistics", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(creator)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.groupId").value(group.id().toString()))
+                .andExpect(jsonPath("$.finishedMatches").value(0))
+                .andExpect(jsonPath("$.registeredGoals").value(0))
+                .andExpect(jsonPath("$.playersWithMatches").value(0))
+                .andExpect(jsonPath("$.currentPlayer.userId").value(creator.user().id().toString()))
+                .andExpect(jsonPath("$.currentPlayer.displayName").value("Jogadora Principal"))
+                .andExpect(jsonPath("$.currentPlayer.totals.gamesPlayed").value(0))
+                .andExpect(jsonPath("$.rankings.goals[0].rank").value(1))
+                .andExpect(jsonPath("$.matchHistory").isEmpty());
+
+        mockMvc.perform(get(
+                        "/api/groups/{groupId}/statistics/players/{userId}",
+                        group.id(),
+                        creator.user().id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(creator)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.player.currentUser").value(true))
+                .andExpect(jsonPath("$.player.currentMember").value(true))
+                .andExpect(jsonPath("$.matchHistory").isEmpty());
+
+        mockMvc.perform(get("/api/groups/{groupId}/statistics", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(outsider)))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value("GROUP_ACCESS_DENIED"));
     }

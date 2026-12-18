@@ -25,6 +25,15 @@ public interface FootballMatchRepository extends JpaRepository<FootballMatch, UU
             MatchStatus status,
             Instant startsAt);
 
+    List<FootballMatch> findAllByGroupIdInAndStatusInOrderByStartsAtAsc(
+            Collection<UUID> groupIds, Collection<MatchStatus> statuses);
+
+    List<FootballMatch> findAllByGroupIdAndStatusInOrderByStartsAtAsc(
+            UUID groupId, Collection<MatchStatus> statuses);
+
+    List<FootballMatch> findAllByGroupIdAndStatusOrderByFinishedAtDescStartsAtDesc(
+            UUID groupId, MatchStatus status);
+
     List<FootballMatch> findAllByGroupIdAndStatusAndPaymentAmountIsNotNullAndStartsAtAfterOrderByStartsAtAsc(
             UUID groupId,
             MatchStatus status,
@@ -38,11 +47,21 @@ public interface FootballMatchRepository extends JpaRepository<FootballMatch, UU
             MatchStatus status,
             Instant startsAt);
 
+    List<FootballMatch> findAllByStatusAndStartedAtLessThanEqualOrderByStartedAtAsc(
+            MatchStatus status, Instant startedAt);
+
     List<FootballMatch> findTop50ByStatusAndAttendanceOpenedAtIsNullAndAttendanceOpensAtLessThanEqualOrderByAttendanceOpensAtAsc(
             MatchStatus status,
             Instant attendanceOpensAt);
 
     Optional<FootballMatch> findFirstBySeriesIdOrderByOccurrenceNumberDesc(UUID seriesId);
+
+    long countBySeriesIdAndStatusAndStartsAtAfter(
+            UUID seriesId,
+            MatchStatus status,
+            Instant startsAt);
+
+    long countBySeriesIdAndStatus(UUID seriesId, MatchStatus status);
 
     List<FootballMatch> findAllBySeriesIdAndStatusAndStartsAtAfter(
             UUID seriesId,

@@ -32,7 +32,7 @@ final class MatchRecurrenceSupport {
                         .plusWeeks(1)
                         .toInstant();
 
-        return new FootballMatch(
+        FootballMatch next = new FootballMatch(
                 series.getGroupId(),
                 series.getId(),
                 previous.getOccurrenceNumber() + 1,
@@ -40,13 +40,28 @@ final class MatchRecurrenceSupport {
                 series.getTimeZone(),
                 series.getVenue(),
                 series.getMaxPlayers(),
+                series.getMatchType(),
+                series.getTeamCount(),
+                series.getRequiredGoalkeepers(),
+                series.getModality(),
+                series.getMinimumPlayers(),
                 series.getPaymentAmount(),
                 series.getPixKey(),
+                series.isGoalkeeperPays(),
                 series.getNotes(),
                 nextAttendanceOpening,
                 null,
                 nextSignupDeadline,
                 nextPaymentDeadline,
                 series.getCreatedBy());
+        next.configureTiming(new MatchTimingPolicy.MatchTimingConfiguration(
+                series.isPeriodsEnabled(),
+                series.getRegulationPeriodCount(),
+                series.getRegulationPeriodMinutes(),
+                series.isOvertimeEnabled(),
+                series.getOvertimePeriodCount(),
+                series.getOvertimePeriodMinutes(),
+                series.isPenaltyShootoutEnabled()));
+        return next;
     }
 }

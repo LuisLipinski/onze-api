@@ -41,6 +41,12 @@ class PasswordResetServiceTest {
     private PasswordResetEmailSender emailSender;
 
     @Mock
+    private LoginProtectionService loginProtectionService;
+
+    @Mock
+    private RefreshTokenService refreshTokenService;
+
+    @Mock
     private User user;
 
     private PasswordResetService service;
@@ -52,7 +58,8 @@ class PasswordResetServiceTest {
                 userRepository,
                 resetCodeRepository,
                 passwordEncoder,
-                emailSender);
+                emailSender,
+                loginProtectionService, refreshTokenService, Instant::now);
         userId = UUID.randomUUID();
     }
 
@@ -115,7 +122,7 @@ class PasswordResetServiceTest {
                 now.plusSeconds(900),
                 now.minusSeconds(60));
 
-        when(userRepository.findByEmailIgnoreCase("user@example.com")).thenReturn(Optional.of(user));
+        when(userRepository.findByEmailForLogin("user@example.com")).thenReturn(Optional.of(user));
         when(user.getId()).thenReturn(userId);
         when(resetCodeRepository.findTopByUserIdAndConsumedAtIsNullOrderByCreatedAtDesc(userId))
                 .thenReturn(Optional.of(reset));
@@ -128,7 +135,9 @@ class PasswordResetServiceTest {
                 "123456",
                 "NewStrongPass123!"));
 
-        verify(user).changePasswordHash("new-password-hash");
+        verify(user).changePasswordHash(org.mockito.ArgumentMatchers.eq("new-password-hash"), any(Instant.class));
+        verify(refreshTokenService).revokeAllForUser(userId);
+        verify(loginProtectionService).clear(user);
         verify(userRepository).save(user);
         assertNotNull(reset.getConsumedAt());
     }
@@ -146,7 +155,7 @@ class PasswordResetServiceTest {
         reset.registerFailedAttempt(now.minusSeconds(2));
         reset.registerFailedAttempt(now.minusSeconds(1));
 
-        when(userRepository.findByEmailIgnoreCase("user@example.com")).thenReturn(Optional.of(user));
+        when(userRepository.findByEmailForLogin("user@example.com")).thenReturn(Optional.of(user));
         when(user.getId()).thenReturn(userId);
         when(resetCodeRepository.findTopByUserIdAndConsumedAtIsNullOrderByCreatedAtDesc(userId))
                 .thenReturn(Optional.of(reset));
@@ -161,7 +170,7 @@ class PasswordResetServiceTest {
 
         assertNotNull(reset.getConsumedAt());
         verify(resetCodeRepository).save(reset);
-        verify(user, never()).changePasswordHash(any());
+        verify(user, never()).changePasswordHash(any(), any());
     }
 
     @Test
@@ -173,7 +182,7 @@ class PasswordResetServiceTest {
                 now.minusSeconds(1),
                 now.minusSeconds(901));
 
-        when(userRepository.findByEmailIgnoreCase("user@example.com")).thenReturn(Optional.of(user));
+        when(userRepository.findByEmailForLogin("user@example.com")).thenReturn(Optional.of(user));
         when(user.getId()).thenReturn(userId);
         when(resetCodeRepository.findTopByUserIdAndConsumedAtIsNullOrderByCreatedAtDesc(userId))
                 .thenReturn(Optional.of(reset));

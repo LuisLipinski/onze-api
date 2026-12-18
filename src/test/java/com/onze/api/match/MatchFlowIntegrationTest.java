@@ -3,7 +3,9 @@ package com.onze.api.match;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.List;
+import java.util.UUID;
 
+import com.onze.api.IntegrationTestSupport;
 import com.onze.api.auth.AuthModels.AuthResponse;
 import com.onze.api.auth.PasswordResetCodeRepository;
 import com.onze.api.group.GroupInviteModels.InviteResponse;
@@ -20,15 +22,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
-import org.testcontainers.postgresql.PostgreSQLContainer;
 
 import tools.jackson.databind.json.JsonMapper;
 
@@ -41,24 +39,17 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@Testcontainers
 @SpringBootTest(properties = {
         "security.jwt.secret=onze-match-integration-secret-with-at-least-32-bytes",
         "security.jwt.issuer=onze-api-match-integration-test",
         "notifications.expo.enabled=false",
+        "dev.test-data.enabled=true",
         "matches.processing.initial-delay-ms=3600000"
 })
 @AutoConfigureMockMvc
-class MatchFlowIntegrationTest {
+class MatchFlowIntegrationTest extends IntegrationTestSupport {
 
     private static final ZoneId SAO_PAULO = ZoneId.of("America/Sao_Paulo");
-
-    @Container
-    @ServiceConnection
-    static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:18-alpine")
-            .withDatabaseName("onze_match_test")
-            .withUsername("onze")
-            .withPassword("onze");
 
     @Autowired
     private MockMvc mockMvc;
@@ -104,6 +95,423 @@ class MatchFlowIntegrationTest {
     }
 
     @Test
+    void shouldReturnStandardValidationErrorForInvalidMatchRequest() throws Exception {
+        AuthResponse creator = register("match-validation@example.com", "Principal");
+        GroupResponse group = createGroup(creator, "Pelada validada");
+        LocalDate date = LocalDate.now(SAO_PAULO).plusDays(3);
+
+        mockMvc.perform(post("/api/groups/{groupId}/matches", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(creator))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(matchBody(date, "NONE", 10)
+                                .replace("\"venue\": \"Arena Onze\"", "\"venue\": \"   \"")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.message").value("Verifique os dados informados."));
+    }
+
+    @Test
+    void shouldPersistTeamStatisticsBySideAndRestrictEditsToManagers() throws Exception {
+        AuthResponse creator = register("stats-primary@example.com", "Admin Estatísticas");
+        AuthResponse viewer = register("stats-viewer@example.com", "Torcedor");
+        GroupResponse group = createGroup(creator, "Pelada com detalhes");
+        join(viewer, createInvite(creator, group.id()).code());
+        var result = mockMvc.perform(post("/api/groups/{groupId}/matches", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(creator))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(matchBody(LocalDate.now(SAO_PAULO).plusDays(3), "NONE", 10)))
+                .andExpect(status().isCreated()).andReturn();
+        MatchResponse match = jsonMapper.readValue(result.getResponse().getContentAsString(), MatchResponse.class);
+        mockMvc.perform(put("/api/matches/{matchId}/live/start", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(creator)))
+                .andExpect(status().isOk());
+
+        UUID playerAssignmentId = addPlayer(match.id(), 1, creator.user().id());
+
+        mockMvc.perform(post("/api/matches/{matchId}/live/team-statistics", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(viewer))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"sideNumber\":1,\"type\":\"FOULS\",\"delta\":1}"))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(post("/api/matches/{matchId}/live/team-statistics", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(creator))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"sideNumber\":1,\"type\":\"SHOTS_ON_TARGET\",\"delta\":1,\"playerAssignmentId\":\""
+                                + playerAssignmentId + "\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.teamStatistics[0].shots").value(1))
+                .andExpect(jsonPath("$.teamStatistics[0].shotsOnTarget").value(1))
+                .andExpect(jsonPath("$.shotEvents[0].playerDisplayName").value("Admin Estatísticas"));
+        mockMvc.perform(post("/api/matches/{matchId}/live/team-statistics", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(creator))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"sideNumber\":2,\"type\":\"CORNERS\",\"delta\":1}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.teamStatistics[1].corners").value(1));
+        mockMvc.perform(post("/api/matches/{matchId}/live/team-statistics", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(creator))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"sideNumber\":1,\"type\":\"SHOTS\",\"delta\":-1}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_TEAM_STATISTIC"));
+
+        mockMvc.perform(get("/api/matches/{matchId}/live", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(viewer)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.teamStatistics[0].sideNumber").value(1))
+                .andExpect(jsonPath("$.teamStatistics[1].sideNumber").value(2));
+        mockMvc.perform(put("/api/matches/{matchId}/live/finish", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(creator)))
+                .andExpect(status().isOk());
+        mockMvc.perform(get("/api/matches/{matchId}/live", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(viewer)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.teamStatistics[0].shots").value(1))
+                .andExpect(jsonPath("$.teamStatistics[1].corners").value(1));
+    }
+
+    @Test
+    void attributesShotsAndGoalsToTheRightPlayersAndReversesThemOnDeletion() throws Exception {
+        AuthResponse admin = register("own-goal-admin@example.com", "Artilheiro");
+        AuthResponse defender = register("own-goal-defender@example.com", "Defensor");
+        GroupResponse group = createGroup(admin, "Pelada com gols contra");
+        join(defender, createInvite(admin, group.id()).code());
+        var created = mockMvc.perform(post("/api/groups/{groupId}/matches", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(matchBody(LocalDate.now(SAO_PAULO).plusDays(3), "NONE", 10)))
+                .andExpect(status().isCreated()).andReturn();
+        MatchResponse match = jsonMapper.readValue(created.getResponse().getContentAsString(), MatchResponse.class);
+        mockMvc.perform(put("/api/matches/{matchId}/live/start", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin)))
+                .andExpect(status().isOk());
+        UUID scorerId = addPlayer(match.id(), 1, admin.user().id());
+        UUID defenderId = addPlayer(match.id(), 2, defender.user().id());
+
+        mockMvc.perform(post("/api/matches/{matchId}/live/team-statistics", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"sideNumber\":1,\"type\":\"SHOTS\",\"delta\":1}"))
+                .andExpect(status().isBadRequest());
+        mockMvc.perform(post("/api/matches/{matchId}/live/team-statistics", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"sideNumber\":2,\"type\":\"SHOTS\",\"delta\":1,\"playerAssignmentId\":\""
+                                + scorerId + "\"}"))
+                .andExpect(status().isBadRequest());
+        mockMvc.perform(post("/api/matches/{matchId}/live/team-statistics", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"sideNumber\":1,\"type\":\"SHOTS_ON_TARGET\",\"delta\":1,\"playerAssignmentId\":\""
+                                + scorerId + "\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.teamStatistics[0].shotsOnTarget").value(1))
+                .andExpect(jsonPath("$.shotEvents[0].playerAssignmentId").value(scorerId.toString()));
+
+        var normal = mockMvc.perform(post("/api/matches/{matchId}/live/goals", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"scorerAssignmentId\":\"" + scorerId
+                                + "\",\"penalty\":false,\"sideNumber\":1,\"ownGoal\":false}"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.liveMatch.scores[0].score").value(1))
+                .andExpect(jsonPath("$.liveMatch.teamStatistics[0].shots").value(2))
+                .andExpect(jsonPath("$.liveMatch.teamStatistics[0].shotsOnTarget").value(2))
+                .andExpect(jsonPath("$.liveMatch.teamStatistics[0].goalShots").value(1))
+                .andReturn();
+        String normalId = jsonMapper.readTree(normal.getResponse().getContentAsString())
+                .path("event").path("id").asText();
+
+        mockMvc.perform(post("/api/matches/{matchId}/live/team-statistics", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"sideNumber\":1,\"type\":\"SHOTS_ON_TARGET\",\"delta\":-1}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.teamStatistics[0].shotsOnTarget").value(1))
+                .andExpect(jsonPath("$.shotEvents.length()").value(0));
+        mockMvc.perform(post("/api/matches/{matchId}/live/team-statistics", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"sideNumber\":1,\"type\":\"SHOTS_ON_TARGET\",\"delta\":-1}"))
+                .andExpect(status().isBadRequest());
+
+        mockMvc.perform(post("/api/matches/{matchId}/live/goals", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"scorerAssignmentId\":\"" + defenderId
+                                + "\",\"penalty\":false,\"sideNumber\":1,\"ownGoal\":false}"))
+                .andExpect(status().isBadRequest());
+        var own = mockMvc.perform(post("/api/matches/{matchId}/live/goals", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"scorerAssignmentId\":\"" + defenderId
+                                + "\",\"penalty\":false,\"sideNumber\":1,\"ownGoal\":true}"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.event.sideNumber").value(1))
+                .andExpect(jsonPath("$.event.ownGoal").value(true))
+                .andExpect(jsonPath("$.event.shotRecorded").value(false))
+                .andExpect(jsonPath("$.liveMatch.scores[0].score").value(2))
+                .andExpect(jsonPath("$.liveMatch.teamStatistics[0].shotsOnTarget").value(1))
+                .andReturn();
+        String ownId = jsonMapper.readTree(own.getResponse().getContentAsString())
+                .path("event").path("id").asText();
+
+        mockMvc.perform(delete("/api/matches/{matchId}/live/goals/{eventId}", match.id(), ownId)
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.scores[0].score").value(1))
+                .andExpect(jsonPath("$.teamStatistics[0].shotsOnTarget").value(1));
+        mockMvc.perform(delete("/api/matches/{matchId}/live/goals/{eventId}", match.id(), normalId)
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.scores[0].score").value(0))
+                .andExpect(jsonPath("$.teamStatistics[0].shotsOnTarget").value(0));
+    }
+
+    @Test
+    void tracksFoulsPenaltyAwardMissedAndScoredKicksAndRevertsTheLinkedGoal() throws Exception {
+        AuthResponse admin = register("foul-admin@example.com", "Atacante");
+        AuthResponse defender = register("foul-defender@example.com", "Defensor");
+        GroupResponse group = createGroup(admin, "Pelada com pênalti em jogo");
+        join(defender, createInvite(admin, group.id()).code());
+        var created = mockMvc.perform(post("/api/groups/{groupId}/matches", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(matchBody(LocalDate.now(SAO_PAULO).plusDays(3), "NONE", 10)))
+                .andExpect(status().isCreated()).andReturn();
+        MatchResponse match = jsonMapper.readValue(created.getResponse().getContentAsString(), MatchResponse.class);
+        mockMvc.perform(put("/api/matches/{matchId}/live/start", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin)))
+                .andExpect(status().isOk());
+        UUID attackerId = addPlayer(match.id(), 1, admin.user().id());
+        UUID defenderId = addPlayer(match.id(), 2, defender.user().id());
+
+        mockMvc.perform(post("/api/matches/{matchId}/live/team-statistics", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"sideNumber\":2,\"type\":\"FOULS\",\"delta\":1}"))
+                .andExpect(status().isBadRequest());
+        mockMvc.perform(post("/api/matches/{matchId}/live/fouls", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(defender))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"offenderAssignmentId\":\"" + defenderId + "\",\"penalty\":true}"))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(post("/api/matches/{matchId}/live/fouls", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"offenderAssignmentId\":\"" + defenderId + "\",\"penalty\":true}"))
+                .andExpect(status().isBadRequest());
+
+        String awardBody = "{\"offenderAssignmentId\":\"" + defenderId
+                + "\",\"victimAssignmentId\":\"" + attackerId + "\",\"penalty\":true}";
+        var regularFoul = mockMvc.perform(post("/api/matches/{matchId}/live/fouls", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(awardBody.replace("\"penalty\":true", "\"penalty\":false")))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.foulEvents[0].offenderSideNumber").value(2))
+                .andExpect(jsonPath("$.foulEvents[0].victimSideNumber").value(1))
+                .andExpect(jsonPath("$.teamStatistics[0].fouls").value(1))
+                .andReturn();
+        String regularId = jsonMapper.readTree(regularFoul.getResponse().getContentAsString())
+                .path("foulEvents").get(0).path("id").asText();
+        mockMvc.perform(delete("/api/matches/{matchId}/live/fouls/{eventId}", match.id(), regularId)
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.foulEvents.length()").value(0));
+        var award = mockMvc.perform(post("/api/matches/{matchId}/live/fouls", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON).content(awardBody))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.foulEvents[0].victimDisplayName").value("Atacante"))
+                .andExpect(jsonPath("$.foulEvents[0].scored").isEmpty())
+                .andExpect(jsonPath("$.foulEvents[0].resolvedAt").isEmpty())
+                .andExpect(jsonPath("$.teamStatistics[0].sideNumber").value(2))
+                .andExpect(jsonPath("$.teamStatistics[0].fouls").value(1))
+                .andReturn();
+        String awardId = jsonMapper.readTree(award.getResponse().getContentAsString())
+                .path("foulEvents").get(0).path("id").asText();
+        mockMvc.perform(post("/api/matches/{matchId}/live/fouls/{eventId}/resolve", match.id(), awardId)
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"takerAssignmentId\":\"" + defenderId + "\",\"scored\":false}"))
+                .andExpect(status().isBadRequest());
+        mockMvc.perform(post("/api/matches/{matchId}/live/fouls/{eventId}/resolve", match.id(), awardId)
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"takerAssignmentId\":\"" + attackerId + "\",\"scored\":false}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.foulEvents[0].scored").value(false))
+                .andExpect(jsonPath("$.foulEvents[0].resolvedAt").isNotEmpty())
+                .andExpect(jsonPath("$.foulEvents[0].resolutionElapsedSeconds").isNumber())
+                .andExpect(jsonPath("$.foulEvents[0].takerDisplayName").value("Atacante"))
+                .andExpect(jsonPath("$.teamStatistics[0].shots").value(1))
+                .andExpect(jsonPath("$.teamStatistics[0].shotsOnTarget").value(0));
+        mockMvc.perform(post("/api/matches/{matchId}/live/team-statistics", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"sideNumber\":1,\"type\":\"SHOTS\",\"delta\":-1}"))
+                .andExpect(status().isBadRequest());
+
+        var second = mockMvc.perform(post("/api/matches/{matchId}/live/fouls", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON).content(awardBody))
+                .andExpect(status().isCreated()).andReturn();
+        String secondId = jsonMapper.readTree(second.getResponse().getContentAsString())
+                .path("foulEvents").get(0).path("id").asText();
+        var converted = mockMvc.perform(post("/api/matches/{matchId}/live/fouls/{eventId}/resolve", match.id(), secondId)
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"takerAssignmentId\":\"" + attackerId + "\",\"scored\":true}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.scores[0].score").value(1))
+                .andExpect(jsonPath("$.teamStatistics[0].shots").value(2))
+                .andExpect(jsonPath("$.teamStatistics[0].shotsOnTarget").value(1))
+                .andExpect(jsonPath("$.foulEvents[0].scored").value(true))
+                .andReturn();
+        String goalId = jsonMapper.readTree(converted.getResponse().getContentAsString())
+                .path("foulEvents").get(0).path("goalEventId").asText();
+        mockMvc.perform(delete("/api/matches/{matchId}/live/goals/{eventId}", match.id(), goalId)
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin)))
+                .andExpect(status().isBadRequest());
+        mockMvc.perform(delete("/api/matches/{matchId}/live/fouls/{eventId}", match.id(), secondId)
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.scores[0].score").value(0))
+                .andExpect(jsonPath("$.teamStatistics[0].shots").value(1))
+                .andExpect(jsonPath("$.teamStatistics[1].fouls").value(1));
+    }
+
+    private UUID addPlayer(UUID matchId, int sideNumber, UUID userId) {
+        UUID id = UUID.randomUUID();
+        jdbcTemplate.update("""
+                INSERT INTO match_team_assignments
+                    (id, match_id, team_number, participant_type, participant_id,
+                     assigned_role, assignment_reason, position_origin)
+                VALUES (?, ?, ?, 'MEMBER', ?, 'DEFENDER', 'MANUAL_ADMIN_CHANGE', 'MANUAL')
+                """, id, matchId, sideNumber, userId);
+        return id;
+    }
+
+    @Test
+    void shouldFinishLastPeriodOnlyAfterAddedTimeAndKeepShootoutSeparateFromGoals() throws Exception {
+        AuthResponse creator = register("timed-shootout@example.com", "Principal Tempos");
+        GroupResponse group = createGroup(creator, "Pelada com pênaltis");
+        var created = mockMvc.perform(post("/api/groups/{groupId}/matches", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(creator))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(timedMatchBody(LocalDate.now(SAO_PAULO).plusDays(3), false, true)))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.periodCount").value(1))
+                .andExpect(jsonPath("$.penaltyShootoutEnabled").value(true))
+                .andReturn();
+        MatchResponse match = jsonMapper.readValue(
+                created.getResponse().getContentAsString(), MatchResponse.class);
+        mockMvc.perform(put("/api/matches/{matchId}/live/start", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(creator)))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(put("/api/matches/{matchId}/live/period/added-time", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(creator))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"minutes\":1}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.periods[0].addedTimeMinutes").value(1));
+        mockMvc.perform(put("/api/matches/{matchId}/live/period/finish", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(creator)))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("MATCH_PERIOD_NOT_READY"));
+
+        jdbcTemplate.update(
+                "UPDATE match_periods SET started_at = NOW() - INTERVAL '3 minutes' WHERE match_id = ?",
+                match.id());
+        mockMvc.perform(put("/api/matches/{matchId}/live/period/finish", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(creator)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("IN_PROGRESS"))
+                .andExpect(jsonPath("$.phase").value("PENALTY_SHOOTOUT"))
+                .andExpect(jsonPath("$.scores[0].score").value(0));
+
+        StringBuilder lineup = new StringBuilder("{\"takers\":[");
+        for (int team = 1; team <= 2; team++) {
+            for (int order = 1; order <= 5; order++) {
+                if (lineup.charAt(lineup.length() - 1) != '[') lineup.append(',');
+                lineup.append("{\"teamNumber\":").append(team)
+                        .append(",\"kickOrder\":").append(order)
+                        .append(",\"displayName\":\"Jogador ").append(team)
+                        .append('-').append(order).append("\"}");
+            }
+        }
+        lineup.append("]}");
+        mockMvc.perform(put("/api/matches/{matchId}/live/penalties/lineup", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(creator))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(lineup.toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.penaltyShootout.status").value("IN_PROGRESS"));
+        for (int kick = 0; kick < 6; kick++) {
+            mockMvc.perform(post("/api/matches/{matchId}/live/penalties/attempts", match.id())
+                            .header(HttpHeaders.AUTHORIZATION, bearer(creator))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"scored\":" + (kick % 2 == 0) + "}"))
+                    .andExpect(status().isOk());
+        }
+        mockMvc.perform(get("/api/matches/{matchId}/live", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(creator)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("IN_PROGRESS"))
+                .andExpect(jsonPath("$.penaltyShootout.status").value("AWAITING_CONFIRMATION"))
+                .andExpect(jsonPath("$.penaltyShootout.winnerTeamNumber").value(1))
+                .andExpect(jsonPath("$.penaltyShootout.teamOneScore").value(3))
+                .andExpect(jsonPath("$.goalEvents.length()").value(0))
+                .andExpect(jsonPath("$.scores[0].score").value(0));
+        mockMvc.perform(put("/api/matches/{matchId}/live/penalties/confirm-winner", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(creator)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("FINISHED"))
+                .andExpect(jsonPath("$.penaltyShootout.status").value("COMPLETED"));
+    }
+
+    @Test
+    void shouldPlayOvertimeOnlyForATieAndFinishAfterItsLastPeriod() throws Exception {
+        AuthResponse creator = register("timed-overtime@example.com", "Principal Prorrogação");
+        GroupResponse group = createGroup(creator, "Pelada com prorrogação");
+        var created = mockMvc.perform(post("/api/groups/{groupId}/matches", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(creator))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(timedMatchBody(LocalDate.now(SAO_PAULO).plusDays(3), true, false)))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.overtimePeriodCount").value(1))
+                .andReturn();
+        MatchResponse match = jsonMapper.readValue(
+                created.getResponse().getContentAsString(), MatchResponse.class);
+        mockMvc.perform(put("/api/matches/{matchId}/live/start", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(creator)))
+                .andExpect(status().isOk());
+        jdbcTemplate.update(
+                "UPDATE match_periods SET started_at = NOW() - INTERVAL '3 minutes' WHERE match_id = ?",
+                match.id());
+        mockMvc.perform(put("/api/matches/{matchId}/live/period/finish", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(creator)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("IN_PROGRESS"));
+        mockMvc.perform(put("/api/matches/{matchId}/live/period/start-next", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(creator)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.phase").value("OVERTIME"))
+                .andExpect(jsonPath("$.periods[1].periodType").value("OVERTIME"));
+        jdbcTemplate.update(
+                "UPDATE match_periods SET started_at = NOW() - INTERVAL '3 minutes' "
+                        + "WHERE match_id = ? AND period_type = 'OVERTIME'",
+                match.id());
+        mockMvc.perform(put("/api/matches/{matchId}/live/period/finish", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(creator)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("FINISHED"))
+                .andExpect(jsonPath("$.phase").value("FINISHED"));
+    }
+
+    @Test
     void shouldCreateOneOffMatchLetMembersConfirmAndEnforcePlayerLimit() throws Exception {
         AuthResponse creator = register("match-primary@example.com", "Principal");
         AuthResponse firstMember = register("match-first@example.com", "Primeiro");
@@ -112,6 +520,7 @@ class MatchFlowIntegrationTest {
         InviteResponse invite = createInvite(creator, group.id());
         join(firstMember, invite.code());
         join(secondMember, invite.code());
+        setGoalkeeperProfiles(group.id(), creator, firstMember, secondMember);
 
         LocalDate date = LocalDate.now(SAO_PAULO).plusDays(3);
         var createResult = mockMvc.perform(post("/api/groups/{groupId}/matches", group.id())
@@ -142,12 +551,13 @@ class MatchFlowIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.goingCount").value(2));
         confirmAttendance(match.id(), secondMember, "GOING")
-                .andExpect(status().isConflict())
-                .andExpect(jsonPath("$.code").value("MATCH_FULL"));
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.myAttendance").value("WAITLISTED"))
+                .andExpect(jsonPath("$.myWaitlistPosition").value(1));
 
         confirmAttendance(match.id(), creator, "NOT_GOING")
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.goingCount").value(1))
+                .andExpect(jsonPath("$.goingCount").value(2))
                 .andExpect(jsonPath("$.notGoingCount").value(1));
         confirmAttendance(match.id(), secondMember, "GOING")
                 .andExpect(status().isOk())
@@ -198,7 +608,7 @@ class MatchFlowIntegrationTest {
                         .header(HttpHeaders.AUTHORIZATION, bearer(creator))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"permissions": ["SCHEDULE_GAMES"]}
+                                {"permissions": ["SCHEDULE_GAMES", "CANCEL_GAMES"]}
                                 """))
                 .andExpect(status().isOk());
 
@@ -216,7 +626,7 @@ class MatchFlowIntegrationTest {
                 MatchResponse.class);
 
         MatchResponse[] initialMatches = listGroupMatches(admin, group.id());
-        assertThat(initialMatches).hasSize(2);
+        assertThat(initialMatches).hasSize(4);
         MatchResponse second = initialMatches[1];
         assertThat(second.attendanceOpen()).isFalse();
         assertThat(second.attendanceOpensAt().atZone(SAO_PAULO).toLocalTime().getHour()).isEqualTo(9);
@@ -235,14 +645,16 @@ class MatchFlowIntegrationTest {
                 .andExpect(jsonPath("$.attendanceOpen").value(true));
 
         MatchResponse[] afterOpening = listGroupMatches(admin, group.id());
-        assertThat(afterOpening).hasSize(3);
-        assertThat(matchRepository.count()).isEqualTo(3);
+        assertThat(afterOpening).hasSize(4);
+        assertThat(matchRepository.count()).isEqualTo(4);
         assertThat(notificationJobRepository.count()).isEqualTo(2);
 
         MatchResponse third = afterOpening[2];
         mockMvc.perform(delete("/api/matches/{matchId}", second.id())
                         .header(HttpHeaders.AUTHORIZATION, bearer(admin)))
                 .andExpect(status().isNoContent());
+        assertThat(listGroupMatches(admin, group.id())).hasSize(4);
+        assertThat(matchRepository.count()).isEqualTo(5);
         assertThat(notificationJobRepository.findAll())
                 .extracting(MatchNotificationJob::getNotificationType)
                 .contains(MatchNotificationType.MATCH_CANCELLED);
@@ -265,6 +677,65 @@ class MatchFlowIntegrationTest {
     }
 
     @Test
+    void shouldKeepFourWeeklyMatchesOnHomeAndGroupAfterFinishingTheNearestOne() throws Exception {
+        AuthResponse creator = register("weekly-window@example.com", "Principal Janela Semanal");
+        GroupResponse group = createGroup(creator, "Pelada com quatro jogos");
+        LocalDate date = LocalDate.now(SAO_PAULO).plusDays(4);
+
+        var createResult = mockMvc.perform(post("/api/groups/{groupId}/matches", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(creator))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(matchBody(date, "WEEKLY", 18)))
+                .andExpect(status().isCreated())
+                .andReturn();
+        MatchResponse first = jsonMapper.readValue(
+                createResult.getResponse().getContentAsString(),
+                MatchResponse.class);
+
+        MatchResponse[] initialGroupMatches = listGroupMatches(creator, group.id());
+        MatchResponse[] initialHomeMatches = listUpcomingMatches(creator);
+        assertThat(initialGroupMatches).hasSize(4);
+        assertThat(initialHomeMatches).hasSize(4);
+        assertThat(initialHomeMatches)
+                .extracting(MatchResponse::id)
+                .containsExactlyElementsOf(
+                        java.util.Arrays.stream(initialGroupMatches).map(MatchResponse::id).toList());
+        assertThat(matchRepository.count()).isEqualTo(4);
+
+        mockMvc.perform(put("/api/matches/{matchId}/live/start", first.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(creator)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("IN_PROGRESS"));
+
+        MatchResponse[] whileInProgress = listUpcomingMatches(creator);
+        assertThat(whileInProgress).hasSize(4);
+        assertThat(whileInProgress)
+                .extracting(MatchResponse::id)
+                .contains(first.id());
+        assertThat(matchRepository.count()).isEqualTo(4);
+
+        mockMvc.perform(put("/api/matches/{matchId}/live/finish", first.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(creator)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("FINISHED"));
+
+        MatchResponse[] nextGroupMatches = listGroupMatches(creator, group.id());
+        MatchResponse[] nextHomeMatches = listUpcomingMatches(creator);
+        assertThat(nextGroupMatches).hasSize(4);
+        assertThat(nextHomeMatches).hasSize(4);
+        assertThat(nextGroupMatches)
+                .extracting(MatchResponse::id)
+                .doesNotContain(first.id());
+        assertThat(nextHomeMatches)
+                .extracting(MatchResponse::id)
+                .containsExactlyElementsOf(
+                        java.util.Arrays.stream(nextGroupMatches).map(MatchResponse::id).toList());
+        assertThat(nextGroupMatches[3].startsAt())
+                .isEqualTo(initialGroupMatches[3].startsAt().plusSeconds(7 * 24 * 60 * 60));
+        assertThat(matchRepository.count()).isEqualTo(5);
+    }
+
+    @Test
     void shouldTrackPaymentsNotifyFullTeamAndQueueCancellation() throws Exception {
         AuthResponse creator = register("payment-primary@example.com", "Principal Pagamentos");
         AuthResponse member = register("payment-member@example.com", "Jogador Pagamentos");
@@ -273,6 +744,7 @@ class MatchFlowIntegrationTest {
         InviteResponse invite = createInvite(creator, group.id());
         join(member, invite.code());
         join(replacement, invite.code());
+        setGoalkeeperProfiles(group.id(), creator, member, replacement);
 
         mockMvc.perform(put("/api/groups/{groupId}/details", group.id())
                         .header(HttpHeaders.AUTHORIZATION, bearer(creator))
@@ -884,6 +1356,388 @@ class MatchFlowIntegrationTest {
                 .contains(MatchNotificationType.PAYMENT_DEADLINE_REMOVAL);
     }
 
+    @Test
+    void shouldIsolateOperationalPermissionsAndApplyRevocationImmediately() throws Exception {
+        AuthResponse primary = register("scopes-primary@example.com", "Principal");
+        AuthResponse admin = register("scopes-admin@example.com", "Admin");
+        AuthResponse player = register("scopes-player@example.com", "Jogador");
+        GroupResponse group = createGroup(primary, "Permissões por área");
+        String code = createInvite(primary, group.id()).code();
+        join(admin, code);
+        join(player, code);
+        GroupMember membership = groupMemberRepository
+                .findByGroupIdAndUserId(group.id(), admin.user().id()).orElseThrow();
+        mockMvc.perform(put("/api/groups/{groupId}/members/{memberId}/promote", group.id(), membership.getId())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(primary)))
+                .andExpect(status().isOk());
+        setAdminPermissions(primary, group.id(), membership.getId(), "SCHEDULE_GAMES");
+        var created = mockMvc.perform(post("/api/groups/{groupId}/matches", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(paidMatchBody(LocalDate.now(SAO_PAULO).plusDays(3), 14)
+                                .replace("\"paymentRequired\": true", "\"paymentRequired\": true, \"paymentAmount\": 20, \"pixKey\": \"pix@example.com\"")))
+                .andExpect(status().isCreated()).andReturn();
+        MatchResponse match = jsonMapper.readValue(created.getResponse().getContentAsString(), MatchResponse.class);
+        confirmAttendance(match.id(), player, "GOING").andExpect(status().isOk());
+
+        mockMvc.perform(get("/api/matches/{matchId}", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.canManage").value(true))
+                .andExpect(jsonPath("$.canManagePlayers").value(false))
+                .andExpect(jsonPath("$.canManagePayments").value(false))
+                .andExpect(jsonPath("$.canManageLive").value(false))
+                .andExpect(jsonPath("$.canCancel").value(false))
+                .andExpect(jsonPath("$.attendances[0].paymentStatus").doesNotExist());
+        mockMvc.perform(delete("/api/matches/{matchId}", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))).andExpect(status().isForbidden());
+        mockMvc.perform(put("/api/matches/{matchId}/live/start", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))).andExpect(status().isForbidden());
+        mockMvc.perform(put("/api/matches/{matchId}/payments/{userId}/confirm", match.id(), player.user().id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))).andExpect(status().isForbidden());
+
+        setAdminPermissions(primary, group.id(), membership.getId(), "MANAGE_MATCH_PLAYERS");
+        mockMvc.perform(post("/api/matches/{matchId}/rental-goalkeepers", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"displayName\":\"Goleiro convidado\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.canManage").value(false))
+                .andExpect(jsonPath("$.canManagePlayers").value(true));
+        setAdminPermissions(primary, group.id(), membership.getId(), "MANAGE_PAYMENTS");
+        mockMvc.perform(post("/api/matches/{matchId}/rental-goalkeepers", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"displayName\":\"Sem acesso\"}"))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(put("/api/matches/{matchId}/payment/reported", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(player)))
+                .andExpect(status().isOk());
+        mockMvc.perform(put("/api/matches/{matchId}/payments/{userId}/confirm", match.id(), player.user().id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.canManagePayments").value(true))
+                .andExpect(jsonPath("$.attendances[0].paymentStatus").value("PAID"));
+
+        confirmAttendance(match.id(), player, "NOT_GOING").andExpect(status().isOk());
+        setAdminPermissions(primary, group.id(), membership.getId(), "MANAGE_MATCH_PLAYERS");
+        mockMvc.perform(get("/api/matches/{matchId}", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.attendances[0].replacementRequiredAt").exists())
+                .andExpect(jsonPath("$.attendances[0].paymentStatus").doesNotExist())
+                .andExpect(jsonPath("$.attendances[0].creditAppliedAmount").doesNotExist());
+        mockMvc.perform(put("/api/matches/{matchId}/replacements/{departedUserId}", match.id(), player.user().id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"replacementUserId\":\"" + admin.user().id() + "\"}"))
+                .andExpect(status().isOk());
+
+        setAdminPermissions(primary, group.id(), membership.getId(), "MANAGE_TEAMS");
+        mockMvc.perform(get("/api/matches/{matchId}/teams", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.canManageTeams").value(true))
+                .andExpect(jsonPath("$.technicalDetailsVisible").value(false));
+        setAdminPermissions(primary, group.id(), membership.getId(), "EDIT_PLAYER_PROFILES");
+        mockMvc.perform(post("/api/matches/{matchId}/teams/generate", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))).andExpect(status().isForbidden());
+
+        setAdminPermissions(primary, group.id(), membership.getId(), "MANAGE_LIVE_MATCH");
+        mockMvc.perform(get("/api/matches/{matchId}", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.canManageLive").value(true))
+                .andExpect(jsonPath("$.canManagePayments").value(false))
+                .andExpect(jsonPath("$.attendances[0].paymentStatus").doesNotExist());
+        mockMvc.perform(put("/api/matches/{matchId}/live/start", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))).andExpect(status().isOk());
+        setAdminPermissions(primary, group.id(), membership.getId());
+        mockMvc.perform(put("/api/matches/{matchId}/live/finish", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))).andExpect(status().isForbidden());
+        mockMvc.perform(put("/api/matches/{matchId}/live/finish", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(primary))).andExpect(status().isOk());
+    }
+
+    @Test
+    void shouldLetMembersShareMatchesWithoutGrantingPublicMembershipOrPrivateData() throws Exception {
+        AuthResponse primary = register("share-primary@example.com", "Principal");
+        AuthResponse member = register("share-member@example.com", "Membro");
+        AuthResponse outsider = register("share-outsider@example.com", "Visitante");
+        GroupResponse group = createGroup(primary, "Grupo privado compartilhado");
+        join(member, createInvite(primary, group.id()).code());
+        var created = mockMvc.perform(post("/api/groups/{groupId}/matches", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(primary))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(matchBody(LocalDate.now(SAO_PAULO).plusDays(3), "NONE", 14)))
+                .andExpect(status().isCreated()).andReturn();
+        MatchResponse match = jsonMapper.readValue(created.getResponse().getContentAsString(), MatchResponse.class);
+        mockMvc.perform(get("/api/matches/{id}/share", match.id()))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/api/matches/{id}/share", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(outsider)))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(get("/api/matches/{id}/share", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(member)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.shareUrl").value(org.hamcrest.Matchers.endsWith("/m/" + match.id())));
+        var landing = mockMvc.perform(get("/m/{id}", match.id()))
+                .andExpect(status().isOk()).andReturn();
+        assertThat(landing.getResponse().getContentType()).startsWith("text/html");
+        assertThat(landing.getResponse().getContentAsString())
+                .contains("onze://match?matchId=" + match.id(), "Abrir no Onze")
+                .doesNotContain(group.name(), "Arena Onze", "Levar colete verde");
+        assertThat(groupMemberRepository.findByGroupIdAndUserId(group.id(), outsider.user().id())).isEmpty();
+        mockMvc.perform(get("/api/matches/{id}", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(outsider)))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(get("/m/{id}", UUID.randomUUID())).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void shouldRemindPendingPlayerAndRequireTheirReportBeforeConfirmingReceipt() throws Exception {
+        AuthResponse primary = register("remind-primary@example.com", "Principal");
+        AuthResponse admin = register("remind-admin@example.com", "Financeiro");
+        AuthResponse player = register("remind-player@example.com", "Jogador");
+        GroupResponse group = createGroup(primary, "Cobrança por jogador");
+        String code = createInvite(primary, group.id()).code();
+        join(admin, code);
+        join(player, code);
+        GroupMember membership = groupMemberRepository
+                .findByGroupIdAndUserId(group.id(), admin.user().id()).orElseThrow();
+        mockMvc.perform(put("/api/groups/{groupId}/members/{memberId}/promote", group.id(), membership.getId())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(primary))).andExpect(status().isOk());
+        setAdminPermissions(primary, group.id(), membership.getId(), "SCHEDULE_GAMES");
+        var created = mockMvc.perform(post("/api/groups/{groupId}/matches", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(primary))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(paidMatchBody(LocalDate.now(SAO_PAULO).plusDays(3), 14)
+                                .replace("\"paymentRequired\": true", "\"paymentRequired\": true, \"paymentAmount\": 20, \"pixKey\": \"pix@example.com\"")))
+                .andExpect(status().isCreated()).andReturn();
+        MatchResponse match = jsonMapper.readValue(created.getResponse().getContentAsString(), MatchResponse.class);
+        confirmAttendance(match.id(), player, "GOING").andExpect(status().isOk());
+        mockMvc.perform(put("/api/matches/{id}/payments/{user}/reject", match.id(), player.user().id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(player))).andExpect(status().isForbidden());
+        mockMvc.perform(put("/api/matches/{id}/payments/{user}/reject", match.id(), player.user().id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))).andExpect(status().isForbidden());
+        mockMvc.perform(post("/api/matches/{id}/payments/{user}/reminder", match.id(), player.user().id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(player))).andExpect(status().isForbidden());
+        mockMvc.perform(post("/api/matches/{id}/payments/{user}/reminder", match.id(), player.user().id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))).andExpect(status().isForbidden());
+        setAdminPermissions(primary, group.id(), membership.getId(), "MANAGE_PAYMENTS");
+        mockMvc.perform(put("/api/matches/{id}/payments/{user}/confirm", match.id(), player.user().id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin)))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("PAYMENT_NOT_REPORTED"));
+        for (int attempt = 0; attempt < 2; attempt++) {
+            mockMvc.perform(post("/api/matches/{id}/payments/{user}/reminder", match.id(), player.user().id())
+                            .header(HttpHeaders.AUTHORIZATION, bearer(admin)))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.attendances[0].paymentStatus").value("PENDING"));
+        }
+        assertThat(notificationJobRepository.findAll().stream()
+                .filter(job -> job.getNotificationType() == MatchNotificationType.PAYMENT_REMINDER)
+                .toList()).singleElement().satisfies(job -> {
+                    assertThat(job.getMatchId()).isEqualTo(match.id());
+                    assertThat(job.getRecipientUserId()).isEqualTo(player.user().id());
+                    assertThat(job.getStatus()).isEqualTo(MatchNotificationStatus.PENDING);
+                });
+        mockMvc.perform(put("/api/matches/{id}/payment/reported", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(player)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.myPaymentStatus").value("REPORTED"));
+        mockMvc.perform(post("/api/matches/{id}/payments/{user}/reminder", match.id(), player.user().id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin)))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("PAYMENT_NOT_PENDING"));
+        mockMvc.perform(put("/api/matches/{id}/payments/{user}/reject", match.id(), player.user().id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.attendances[0].paymentStatus").value("PENDING"))
+                .andExpect(jsonPath("$.attendances[0].status").value("GOING"));
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT payment_reported_at FROM match_attendances WHERE match_id = ? AND user_id = ?",
+                java.sql.Timestamp.class, match.id(), player.user().id())).isNull();
+        mockMvc.perform(put("/api/matches/{id}/payment/reported", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(player)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.myPaymentStatus").value("REPORTED"));
+        assertThat(notificationJobRepository.findAll().stream()
+                .filter(job -> job.getNotificationType() == MatchNotificationType.PAYMENT_REPORTED).toList())
+                .hasSize(4); // Two authorized managers, notified once for each actual report.
+        mockMvc.perform(put("/api/matches/{id}/payments/{user}/confirm", match.id(), player.user().id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.attendances[0].paymentStatus").value("PAID"));
+        mockMvc.perform(put("/api/matches/{id}/payments/{user}/confirm", match.id(), player.user().id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin))).andExpect(status().isOk());
+        mockMvc.perform(put("/api/matches/{id}/payments/{user}/reject", match.id(), player.user().id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(admin)))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("PAYMENT_NOT_REPORTED"));
+        assertThat(notificationJobRepository.findAll().stream()
+                .filter(job -> job.getNotificationType() == MatchNotificationType.PAYMENT_CONFIRMED).toList())
+                .hasSize(1);
+    }
+
+    @Test
+    void shouldFreezeClosedSeasonsKeepGeneralAndCountNewGamesOnlyInCurrentSeason() throws Exception {
+        AuthResponse owner = register("season-owner@example.com", "Artilheiro");
+        AuthResponse viewer = register("season-viewer@example.com", "Jogador");
+        AuthResponse newcomer = register("season-new@example.com", "Novo membro");
+        GroupResponse group = createGroup(owner, "Ranking por temporada");
+        String invite = createInvite(owner, group.id()).code();
+        join(viewer, invite);
+        var initial = mockMvc.perform(get("/api/groups/{id}/statistics", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.canManageSeasons").value(true)).andReturn();
+        String firstId = jsonMapper.readTree(initial.getResponse().getContentAsString())
+                .path("seasons").get(0).path("id").asText();
+        var created = mockMvc.perform(post("/api/groups/{groupId}/matches", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(matchBody(LocalDate.now(SAO_PAULO).plusDays(3), "NONE", 10)))
+                .andExpect(status().isCreated()).andReturn();
+        MatchResponse match = jsonMapper.readValue(created.getResponse().getContentAsString(), MatchResponse.class);
+        mockMvc.perform(put("/api/matches/{id}/live/start", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner))).andExpect(status().isOk());
+        UUID scorer = addPlayer(match.id(), 1, owner.user().id());
+        addPlayer(match.id(), 2, viewer.user().id());
+        mockMvc.perform(post("/api/matches/{id}/live/goals", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner)).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"scorerAssignmentId\":\"" + scorer
+                                + "\",\"penalty\":false,\"sideNumber\":1,\"ownGoal\":false}"))
+                .andExpect(status().isCreated());
+        mockMvc.perform(put("/api/matches/{id}/live/finish", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner))).andExpect(status().isOk());
+        var next = mockMvc.perform(post("/api/groups/{id}/statistics/seasons", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner)).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"expectedCurrentSeasonId\":\"" + firstId + "\"}"))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.number").value(2)).andReturn();
+        String secondId = jsonMapper.readTree(next.getResponse().getContentAsString()).path("id").asText();
+        mockMvc.perform(get("/api/groups/{id}/statistics", group.id()).param("seasonId", secondId)
+                        .header(HttpHeaders.AUTHORIZATION, bearer(viewer)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.finishedMatches").value(0))
+                .andExpect(jsonPath("$.currentPlayer.totals.gamesPlayed").value(0));
+        // A correction to an old source changes the general ranking, never the closed snapshot.
+        jdbcTemplate.update("DELETE FROM match_goal_events WHERE match_id = ?", match.id());
+        jdbcTemplate.update("UPDATE live_match_scores SET score = 0 WHERE match_id = ?", match.id());
+        mockMvc.perform(get("/api/groups/{id}/statistics/players/{user}", group.id(), owner.user().id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(viewer)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.player.totals.goals").value(0))
+                .andExpect(jsonPath("$.player.totals.gamesPlayed").value(1));
+        mockMvc.perform(get("/api/groups/{id}/statistics", group.id()).param("seasonId", firstId)
+                        .header(HttpHeaders.AUTHORIZATION, bearer(viewer)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.rankings.goals[0].value").value(1))
+                .andExpect(jsonPath("$.rankings.goals[0].currentUser").value(false))
+                .andExpect(jsonPath("$.currentPlayer.totals.losses").value(1));
+        mockMvc.perform(get("/api/groups/{id}/statistics/players/{user}", group.id(), owner.user().id())
+                        .param("seasonId", firstId).header(HttpHeaders.AUTHORIZATION, bearer(viewer)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.player.totals.goals").value(1))
+                .andExpect(jsonPath("$.matchHistory[0].goals").value(1));
+        join(newcomer, invite);
+        mockMvc.perform(get("/api/groups/{id}/statistics", group.id()).param("seasonId", firstId)
+                        .header(HttpHeaders.AUTHORIZATION, bearer(newcomer)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.currentPlayer.totals.goals").value(0))
+                .andExpect(jsonPath("$.players.length()").value(2));
+        var later = mockMvc.perform(post("/api/groups/{id}/matches", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner)).contentType(MediaType.APPLICATION_JSON)
+                        .content(matchBody(LocalDate.now(SAO_PAULO).plusDays(4), "NONE", 10)))
+                .andExpect(status().isCreated()).andReturn();
+        MatchResponse newMatch = jsonMapper.readValue(later.getResponse().getContentAsString(), MatchResponse.class);
+        mockMvc.perform(put("/api/matches/{id}/live/start", newMatch.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner))).andExpect(status().isOk());
+        addPlayer(newMatch.id(), 1, owner.user().id());
+        mockMvc.perform(put("/api/matches/{id}/live/finish", newMatch.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner))).andExpect(status().isOk());
+        mockMvc.perform(get("/api/groups/{id}/statistics", group.id()).param("seasonId", secondId)
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.finishedMatches").value(1));
+        mockMvc.perform(get("/api/groups/{id}/statistics", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.finishedMatches").value(2));
+        mockMvc.perform(post("/api/groups/{id}/statistics/seasons", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner)).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"expectedCurrentSeasonId\":\"" + firstId + "\"}"))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("STATISTICS_SEASON_CHANGED"));
+        var third = mockMvc.perform(post("/api/groups/{id}/statistics/seasons", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner)).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"expectedCurrentSeasonId\":\"" + secondId + "\"}"))
+                .andExpect(status().isCreated()).andReturn();
+        String thirdId = jsonMapper.readTree(third.getResponse().getContentAsString()).path("id").asText();
+        mockMvc.perform(get("/api/groups/{id}/statistics", group.id()).param("seasonId", thirdId)
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.finishedMatches").value(0));
+        mockMvc.perform(get("/api/groups/{id}/statistics", group.id()).param("seasonId", secondId)
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.finishedMatches").value(1));
+    }
+
+    @Test
+    void shouldRestrictSeasonCreationToGroupEditorsAndRejectForeignSeasons() throws Exception {
+        AuthResponse owner = register("season-access-owner@example.com", "Principal");
+        AuthResponse member = register("season-access-member@example.com", "Membro");
+        GroupResponse group = createGroup(owner, "Temporadas protegidas");
+        join(member, createInvite(owner, group.id()).code());
+        UUID firstId = jdbcTemplate.queryForObject(
+                "SELECT id FROM group_ranking_seasons WHERE group_id = ?", UUID.class, group.id());
+        String body = "{\"expectedCurrentSeasonId\":\"" + firstId + "\"}";
+        mockMvc.perform(get("/api/groups/{id}/statistics", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(member)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.canManageSeasons").value(false));
+        mockMvc.perform(post("/api/groups/{id}/statistics/seasons", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(member)).contentType(MediaType.APPLICATION_JSON)
+                        .content(body)).andExpect(status().isForbidden());
+        GroupMember membership = groupMemberRepository.findByGroupIdAndUserId(group.id(), member.user().id()).orElseThrow();
+        mockMvc.perform(put("/api/groups/{id}/members/{member}/promote", group.id(), membership.getId())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner))).andExpect(status().isOk());
+        setAdminPermissions(owner, group.id(), membership.getId(), "SCHEDULE_GAMES");
+        mockMvc.perform(post("/api/groups/{id}/statistics/seasons", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(member)).contentType(MediaType.APPLICATION_JSON)
+                        .content(body)).andExpect(status().isForbidden());
+        setAdminPermissions(owner, group.id(), membership.getId(), "EDIT_GROUP");
+        mockMvc.perform(post("/api/groups/{id}/statistics/seasons", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(member)).contentType(MediaType.APPLICATION_JSON)
+                        .content(body)).andExpect(status().isCreated());
+        GroupResponse other = createGroup(owner, "Outro grupo");
+        UUID foreignId = jdbcTemplate.queryForObject(
+                "SELECT id FROM group_ranking_seasons WHERE group_id = ?", UUID.class, other.id());
+        mockMvc.perform(get("/api/groups/{id}/statistics", group.id()).param("seasonId", foreignId.toString())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(member)))
+                .andExpect(status().isNotFound()).andExpect(jsonPath("$.code").value("STATISTICS_SEASON_NOT_FOUND"));
+    }
+
+    @Test
+    void shouldExposeEnabledTestToolsOnlyToAuthorizedMembers() throws Exception {
+        AuthResponse primary = register("test-tools-owner@example.com", "Principal");
+        AuthResponse member = register("test-tools-member@example.com", "Membro");
+        GroupResponse group = createGroup(primary, "Ferramentas habilitadas");
+        join(member, createInvite(primary, group.id()).code());
+        var created = mockMvc.perform(post("/api/groups/{groupId}/matches", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(primary))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(matchBody(LocalDate.now(SAO_PAULO).plusDays(3), "NONE", 14)))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.canManageTestData").value(true)).andReturn();
+        MatchResponse match = jsonMapper.readValue(created.getResponse().getContentAsString(), MatchResponse.class);
+        mockMvc.perform(get("/api/matches/{id}/teams", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(primary)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.canManageTestData").value(true));
+        mockMvc.perform(get("/api/dev/test-data/matches/{id}", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(primary))).andExpect(status().isOk());
+        mockMvc.perform(get("/api/matches/{id}", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(member)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.canManageTestData").value(false));
+        mockMvc.perform(get("/api/matches/{id}/teams", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(member)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.canManageTestData").value(false));
+        mockMvc.perform(get("/api/dev/test-data/matches/{id}", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(member))).andExpect(status().isForbidden());
+    }
+
+    private void setAdminPermissions(AuthResponse primary, UUID groupId, UUID memberId, String... permissions)
+            throws Exception {
+        String body = java.util.Arrays.stream(permissions)
+                .map(permission -> "\"" + permission + "\"")
+                .collect(java.util.stream.Collectors.joining(",", "{\"permissions\":[", "]}"));
+        mockMvc.perform(put("/api/groups/{groupId}/members/{memberId}/permissions", groupId, memberId)
+                        .header(HttpHeaders.AUTHORIZATION, bearer(primary))
+                        .contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isOk());
+    }
+
     private org.springframework.test.web.servlet.ResultActions confirmAttendance(
             java.util.UUID matchId,
             AuthResponse user,
@@ -904,6 +1758,14 @@ class MatchFlowIntegrationTest {
         return jsonMapper.readValue(result.getResponse().getContentAsString(), MatchResponse[].class);
     }
 
+    private MatchResponse[] listUpcomingMatches(AuthResponse user) throws Exception {
+        var result = mockMvc.perform(get("/api/matches/upcoming")
+                        .header(HttpHeaders.AUTHORIZATION, bearer(user)))
+                .andExpect(status().isOk())
+                .andReturn();
+        return jsonMapper.readValue(result.getResponse().getContentAsString(), MatchResponse[].class);
+    }
+
     private String matchBody(LocalDate date, String recurrence, int maxPlayers) {
         return """
                 {
@@ -916,6 +1778,32 @@ class MatchFlowIntegrationTest {
                   "recurrence": "%s"
                 }
                 """.formatted(date, maxPlayers, recurrence);
+    }
+
+    private String timedMatchBody(LocalDate date, boolean overtime, boolean penalties) {
+        return """
+                {
+                  "date": "%s",
+                  "startTime": "20:30:00",
+                  "timeZone": "America/Sao_Paulo",
+                  "venue": "Arena Onze",
+                  "maxPlayers": 14,
+                  "matchType": "INTERNAL",
+                  "teamCount": 2,
+                  "requiredGoalkeepers": 2,
+                  "modality": "FUT7",
+                  "minimumPlayers": 2,
+                  "periodsEnabled": true,
+                  "periodCount": 1,
+                  "periodDurationMinutes": 1,
+                  "overtimeEnabled": %s,
+                  "overtimePeriodCount": %s,
+                  "overtimePeriodDurationMinutes": %s,
+                  "penaltyShootoutEnabled": %s,
+                  "recurrence": "NONE"
+                }
+                """.formatted(date, overtime, overtime ? "1" : "null",
+                        overtime ? "1" : "null", penalties);
     }
 
     private String paidMatchBody(LocalDate date, int maxPlayers) {
@@ -962,6 +1850,76 @@ class MatchFlowIntegrationTest {
                 .andExpect(status().isOk());
     }
 
+    @Test
+    void minimumPlayerDecisionsReturnForbiddenAndNotFoundWithoutChangingTheMatch() throws Exception {
+        AuthResponse owner = register("minimum-owner@onze.test", "Owner");
+        AuthResponse member = register("minimum-member@onze.test", "Member");
+        AuthResponse outsider = register("minimum-outsider@onze.test", "Outsider");
+        GroupResponse group = createGroup(owner, "Minimum decision");
+        join(member, createInvite(owner, group.id()).code());
+        var created = mockMvc.perform(post("/api/groups/{groupId}/matches", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(matchBody(LocalDate.now(SAO_PAULO).plusDays(3), "NONE", 14)))
+                .andExpect(status().isCreated()).andReturn();
+        MatchResponse match = jsonMapper.readValue(created.getResponse().getContentAsString(), MatchResponse.class);
+        String extension = """
+                {"signupDeadlineDate":"%s","signupDeadlineTime":"18:00:00"}
+                """.formatted(LocalDate.now(SAO_PAULO).plusDays(2));
+        String base = "/api/matches/" + match.id() + "/minimum-player-decision";
+        for (String suffix : List.of("", "/approve", "/extend")) {
+            for (AuthResponse actor : List.of(member, outsider)) {
+                if (suffix.isEmpty() && actor == member) continue;
+                var action = suffix.isEmpty() ? get(base) : put(base + suffix);
+                mockMvc.perform(action.header(HttpHeaders.AUTHORIZATION, bearer(actor))
+                                .contentType(MediaType.APPLICATION_JSON).content(extension))
+                        .andExpect(status().isForbidden())
+                        .andExpect(jsonPath("$.code").value("GROUP_ACCESS_DENIED"));
+            }
+            String missing = "/api/matches/" + UUID.randomUUID() + "/minimum-player-decision";
+            var action = suffix.isEmpty() ? get(missing) : put(missing + suffix);
+            mockMvc.perform(action.header(HttpHeaders.AUTHORIZATION, bearer(owner))
+                            .contentType(MediaType.APPLICATION_JSON).content(extension))
+                    .andExpect(status().isNotFound())
+                    .andExpect(jsonPath("$.code").value("MATCH_NOT_FOUND"));
+        }
+        mockMvc.perform(get("/api/matches/{matchId}", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SCHEDULED"))
+                .andExpect(jsonPath("$.goingCount").value(0));
+    }
+
+    @Test
+    void testPlayerScenariosCanReplacePersistedRatingsRepeatedly() throws Exception {
+        AuthResponse owner = register("scenario-owner@onze.test", "Scenario owner");
+        GroupResponse group = createGroup(owner, "Repeated test scenarios");
+        var created = mockMvc.perform(post("/api/groups/{groupId}/matches", group.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(matchBody(LocalDate.now(SAO_PAULO).plusDays(3), "NONE", 14)))
+                .andExpect(status().isCreated()).andReturn();
+        MatchResponse match = jsonMapper.readValue(created.getResponse().getContentAsString(), MatchResponse.class);
+        String base = "/api/dev/test-data/matches/" + match.id();
+        mockMvc.perform(post(base + "/generate")
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner))
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"count\":6}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.created").value(6));
+        for (String scenario : List.of("BALANCED", "ATTACK_VS_DEFENSE", "UNEVEN", "SPECIALISTS",
+                "SECONDARY_POSITIONS", "GOALKEEPER_PRIORITY", "BALANCED")) {
+            mockMvc.perform(put(base + "/scenario")
+                            .header(HttpHeaders.AUTHORIZATION, bearer(owner))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"scenario\":\"" + scenario + "\"}"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.updatedPlayers").value(6));
+            assertThat(jdbcTemplate.queryForObject("""
+                    select count(*) from group_member_skill_ratings r
+                    join group_members m on m.id = r.group_member_id where m.group_id = ?
+                    """, Integer.class, group.id())).isEqualTo(6 * 17);
+        }
+    }
+
     private InviteResponse createInvite(AuthResponse creator, java.util.UUID groupId) throws Exception {
         var result = mockMvc.perform(post("/api/groups/{groupId}/invite", groupId)
                         .header(HttpHeaders.AUTHORIZATION, bearer(creator)))
@@ -999,5 +1957,12 @@ class MatchFlowIntegrationTest {
 
     private String bearer(AuthResponse response) {
         return "Bearer " + response.accessToken();
+    }
+
+    private void setGoalkeeperProfiles(UUID groupId, AuthResponse... players) {
+        for (AuthResponse player : players) {
+            jdbcTemplate.update("UPDATE group_members SET primary_position='GOALKEEPER', dominant_foot='RIGHT' WHERE group_id=? AND user_id=?",
+                    groupId, player.user().id());
+        }
     }
 }

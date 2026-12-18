@@ -13,6 +13,9 @@ import com.onze.api.group.Group;
 import com.onze.api.group.GroupMemberRepository;
 import com.onze.api.group.GroupRepository;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestClient;
@@ -21,6 +24,7 @@ import org.springframework.web.client.RestClient;
 public class ExpoPushNotificationSender {
 
     private static final int EXPO_BATCH_SIZE = 100;
+    private static final Logger LOGGER = LoggerFactory.getLogger(ExpoPushNotificationSender.class);
     private static final Locale PORTUGUESE_BRAZIL = Locale.forLanguageTag("pt-BR");
     private static final DateTimeFormatter MATCH_DATE_FORMATTER = DateTimeFormatter.ofPattern(
             "EEE, dd/MM 'às' HH:mm",
@@ -29,22 +33,44 @@ public class ExpoPushNotificationSender {
     private final GroupRepository groupRepository;
     private final GroupMemberRepository groupMemberRepository;
     private final MatchAttendanceRepository attendanceRepository;
+    private final MatchCapacityService capacityService;
     private final PushDeviceRepository pushDeviceRepository;
     private final RestClient restClient;
     private final boolean enabled;
 
+    @Autowired
     public ExpoPushNotificationSender(
             GroupRepository groupRepository,
             GroupMemberRepository groupMemberRepository,
             MatchAttendanceRepository attendanceRepository,
+            MatchCapacityService capacityService,
             PushDeviceRepository pushDeviceRepository,
             @Value("${notifications.expo.endpoint}") String endpoint,
             @Value("${notifications.expo.enabled:true}") boolean enabled) {
+        this(
+                groupRepository,
+                groupMemberRepository,
+                attendanceRepository,
+                capacityService,
+                pushDeviceRepository,
+                RestClient.builder().baseUrl(endpoint).build(),
+                enabled);
+    }
+
+    ExpoPushNotificationSender(
+            GroupRepository groupRepository,
+            GroupMemberRepository groupMemberRepository,
+            MatchAttendanceRepository attendanceRepository,
+            MatchCapacityService capacityService,
+            PushDeviceRepository pushDeviceRepository,
+            RestClient restClient,
+            boolean enabled) {
         this.groupRepository = groupRepository;
         this.groupMemberRepository = groupMemberRepository;
         this.attendanceRepository = attendanceRepository;
+        this.capacityService = capacityService;
         this.pushDeviceRepository = pushDeviceRepository;
-        this.restClient = RestClient.builder().baseUrl(endpoint).build();
+        this.restClient = restClient;
         this.enabled = enabled;
     }
 
@@ -61,6 +87,15 @@ public class ExpoPushNotificationSender {
             return;
         }
 
+        if ((notificationType == MatchNotificationType.WAITLIST_GOALKEEPER_DECISION
+                || notificationType == MatchNotificationType.WAITLIST_GUEST_DECISION)
+                && (recipientUserId == null || groupMemberRepository
+                        .findByGroupIdAndUserId(match.getGroupId(), recipientUserId)
+                        .filter(member -> member.hasPermission(
+                                com.onze.api.group.GroupAdminPermission.MANAGE_MATCH_PLAYERS)).isEmpty())) {
+            return;
+        }
+
         List<UUID> recipientUserIds = recipientUserId == null
                 ? groupMemberRepository.findAllByGroupIdOrderByCreatedAtAsc(match.getGroupId())
                         .stream()
@@ -74,15 +109,26 @@ public class ExpoPushNotificationSender {
         }
 
         NotificationCopy copy = copyFor(match, group, notificationType, recipientUserId);
+        int acceptedDeviceCount = 0;
+        int deactivatedDeviceCount = 0;
         for (int start = 0; start < devices.size(); start += EXPO_BATCH_SIZE) {
             List<PushDevice> batch = devices.subList(
                     start,
                     Math.min(start + EXPO_BATCH_SIZE, devices.size()));
-            sendBatch(batch, match, notificationType, copy);
+            BatchDeliveryResult result = sendBatch(batch, match, notificationType, copy);
+            acceptedDeviceCount += result.acceptedDeviceCount();
+            deactivatedDeviceCount += result.deactivatedDeviceCount();
         }
+        LOGGER.info(
+                "Expo push batch completed: matchId={}, notificationType={}, acceptedDevices={}, "
+                        + "deactivatedDevices={}",
+                match.getId(),
+                notificationType,
+                acceptedDeviceCount,
+                deactivatedDeviceCount);
     }
 
-    private NotificationCopy copyFor(
+    NotificationCopy copyFor(
             FootballMatch match,
             Group group,
             MatchNotificationType notificationType,
@@ -109,7 +155,7 @@ public class ExpoPushNotificationSender {
                     "Sua vaga em " + group.getName() + " está reservada. O pagamento de "
                             + remainingAmount + " continua pendente.");
             case PAYMENT_DEADLINE_REMOVAL -> new NotificationCopy(
-                    "Vaga liberada por falta de pagamento",
+                    "Vaga liberada por falta de pagamento ⏰",
                     "O prazo de pagamento do jogo de " + group.getName()
                             + " terminou e seu nome foi removido da lista.");
             case PAYMENT_REPORTED -> new NotificationCopy(
@@ -133,26 +179,53 @@ public class ExpoPushNotificationSender {
                     "Sua vaga foi preenchida ✅",
                     "O acerto do seu pagamento no jogo de " + group.getName()
                             + " já pode ser resolvido pelo administrador.");
+            case WAITLIST_PROMOTED -> new NotificationCopy(
+                    "Sua vez chegou ⚽",
+                    "Você saiu da lista de espera e entrou no jogo de " + group.getName()
+                            + ". Confira sua vaga e, se necessário, o pagamento.");
+            case WAITLIST_GOALKEEPER_DECISION -> new NotificationCopy(
+                    "Falta goleiro: escolha como preencher a vaga 🧤",
+                    "O prazo de " + group.getName()
+                            + " terminou. Use o primeiro da fila no gol, adicione um goleiro de aluguel ou convide um goleiro.");
+            case WAITLIST_GUEST_DECISION -> new NotificationCopy(
+                    "Convidado ou membro da lista de espera? ⚽",
+                    group.getName() + " tem convidado e membro aguardando. Abra a partida e escolha quem terá preferência.");
             case MATCH_TOMORROW -> tomorrowCopy(match, group, recipientUserId, remainingAmount);
             case TEAM_FULL -> new NotificationCopy(
                     "Time fechado ✅",
                     group.getName() + " chegou a "
-                            + attendanceRepository.countByMatchIdAndStatus(
-                                    match.getId(),
-                                    AttendanceStatus.GOING)
+                            + capacityService.occupiedSpots(match.getId())
                             + "/"
                             + match.getMaxPlayers()
                             + " jogadores confirmados.");
             case MATCH_CANCELLED -> new NotificationCopy(
                     "Jogo cancelado ⚠️",
-                    group.getName() + ": a partida de " + formattedDate + " foi cancelada.");
+                    group.getName() + ": o jogo de " + formattedDate + " foi cancelado.");
             case SERIES_CANCELLED -> new NotificationCopy(
                     "Jogos semanais encerrados ⚠️",
                     "Os próximos jogos semanais de " + group.getName() + " foram encerrados.");
+            case LIVE_MATCH_STARTED -> new NotificationCopy(
+                    "Jogo iniciado ⚽",
+                    group.getName() + " começou o jogo. Toque para acompanhar ao vivo.");
+            case LIVE_MATCH_GOAL -> new NotificationCopy(
+                    "Gol no jogo! ⚽",
+                    "O placar de " + group.getName() + " foi atualizado. Toque para acompanhar ao vivo.");
+            case LIVE_MATCH_YELLOW_CARD -> new NotificationCopy(
+                    "Cartão amarelo 🟨",
+                    "Novo cartão em " + group.getName() + ". Toque para acompanhar ao vivo.");
+            case LIVE_MATCH_SECOND_YELLOW_CARD -> new NotificationCopy(
+                    "Expulso por dois amarelos 🟨 🟥",
+                    "Houve uma expulsão em " + group.getName() + ". Toque para acompanhar ao vivo.");
+            case LIVE_MATCH_RED_CARD -> new NotificationCopy(
+                    "Cartão vermelho 🟥",
+                    "Houve uma expulsão em " + group.getName() + ". Toque para acompanhar ao vivo.");
+            case LIVE_MATCH_FINISHED -> new NotificationCopy(
+                    "Jogo encerrado 🏁",
+                    "O jogo de " + group.getName() + " terminou. Toque para conferir o resultado.");
         };
     }
 
-    private NotificationCopy settlementResolvedCopy(
+    NotificationCopy settlementResolvedCopy(
             FootballMatch match,
             Group group,
             UUID recipientUserId) {
@@ -163,12 +236,12 @@ public class ExpoPushNotificationSender {
                         .orElse(null);
         if (status == null) {
             return new NotificationCopy(
-                    "Acerto financeiro atualizado",
+                    "Acerto financeiro atualizado 💳",
                     "Consulte o jogo de " + group.getName() + " para ver o resultado.");
         }
         return switch (status) {
             case NOT_RECEIVED -> new NotificationCopy(
-                    "Cobrança encerrada",
+                    "Cobrança encerrada ✅",
                     "O administrador informou que nenhum pagamento foi localizado para "
                             + group.getName() + ".");
             case REFUNDED -> new NotificationCopy(
@@ -176,13 +249,13 @@ public class ExpoPushNotificationSender {
                     "O reembolso do jogo de " + group.getName() + " foi registrado.");
             case CREDITED -> new NotificationCopy(
                     "Crédito registrado ✅",
-                    "Seu saldo será aplicado automaticamente à próxima partida de " + group.getName() + ".");
+                    "Seu saldo será aplicado automaticamente ao próximo jogo de " + group.getName() + ".");
             case RETAINED -> new NotificationCopy(
-                    "Pagamento mantido",
+                    "Pagamento mantido ✅",
                     "O administrador registrou que o pagamento do jogo de " + group.getName()
                             + " será mantido.");
             default -> new NotificationCopy(
-                    "Acerto financeiro atualizado",
+                    "Acerto financeiro atualizado 💳",
                     "Consulte o jogo de " + group.getName() + " para ver o resultado.");
         };
     }
@@ -208,8 +281,8 @@ public class ExpoPushNotificationSender {
         return new NotificationCopy(
                 "Crédito reservado para o próximo jogo 💳",
                 creditAmount == null
-                        ? "Seu crédito foi reservado para a próxima partida de " + group.getName() + "."
-                        : "Seu crédito foi reservado para a partida de " + group.getName()
+                        ? "Seu crédito foi reservado para o próximo jogo de " + group.getName() + "."
+                        : "Seu crédito foi reservado para o jogo de " + group.getName()
                                 + " no valor de " + creditAmount + ". Confirme sua presença para utilizá-lo.");
     }
 
@@ -254,12 +327,35 @@ public class ExpoPushNotificationSender {
                 .orElse(fallbackAmount);
     }
 
-    @SuppressWarnings("unchecked")
-    private void sendBatch(
+    private BatchDeliveryResult sendBatch(
             List<PushDevice> devices,
             FootballMatch match,
             MatchNotificationType notificationType,
             NotificationCopy copy) {
+        return sendBatch(devices, Map.of(
+                "route", isLiveMatchNotification(notificationType) ? "/live-match" : "/match",
+                "matchId", match.getId().toString(),
+                "groupId", match.getGroupId().toString(),
+                "notificationType", notificationType.name()), copy);
+    }
+
+    public void sendGroupDeleted(UUID noticeId, UUID groupId, String groupName, UUID recipientUserId) {
+        if (!enabled) return;
+        List<PushDevice> devices = pushDeviceRepository.findAllByUserIdInAndActiveTrue(List.of(recipientUserId));
+        NotificationCopy copy = new NotificationCopy("Grupo excluído",
+                "O grupo \"" + groupName + "\" foi excluído pelo administrador principal.");
+        Map<String, Object> data = Map.of("route", "/groups", "groupId", groupId.toString(),
+                "noticeId", noticeId.toString(), "notificationType", "GROUP_DELETED");
+        for (int start = 0; start < devices.size(); start += EXPO_BATCH_SIZE) {
+            sendBatch(devices.subList(start, Math.min(start + EXPO_BATCH_SIZE, devices.size())), data, copy);
+        }
+        LOGGER.info("Group deletion push completed: groupId={}, recipientUserId={}, devices={}",
+                groupId, recipientUserId, devices.size());
+    }
+
+    @SuppressWarnings("unchecked")
+    private BatchDeliveryResult sendBatch(
+            List<PushDevice> devices, Map<String, Object> data, NotificationCopy copy) {
         List<Map<String, Object>> messages = new ArrayList<>(devices.size());
         for (PushDevice device : devices) {
             Map<String, Object> message = new HashMap<>();
@@ -269,11 +365,7 @@ public class ExpoPushNotificationSender {
             message.put("channelId", "matches");
             message.put("title", copy.title());
             message.put("body", copy.body());
-            message.put("data", Map.of(
-                    "route", "/match",
-                    "matchId", match.getId().toString(),
-                    "groupId", match.getGroupId().toString(),
-                    "notificationType", notificationType.name()));
+            message.put("data", data);
             messages.add(message);
         }
 
@@ -284,11 +376,17 @@ public class ExpoPushNotificationSender {
         if (response == null || !(response.get("data") instanceof List<?> tickets)) {
             throw new IllegalStateException("Expo returned an invalid push ticket response");
         }
+        if (tickets.size() != devices.size()) {
+            throw new IllegalStateException("Expo returned an unexpected number of push tickets");
+        }
 
         String retryableError = null;
+        int acceptedDeviceCount = 0;
+        int deactivatedDeviceCount = 0;
         for (int index = 0; index < tickets.size() && index < devices.size(); index++) {
             Object value = tickets.get(index);
             if (!(value instanceof Map<?, ?> ticket) || !"error".equals(ticket.get("status"))) {
+                acceptedDeviceCount++;
                 continue;
             }
 
@@ -297,7 +395,14 @@ public class ExpoPushNotificationSender {
                     ? String.valueOf(details.get("error"))
                     : "UNKNOWN";
             if ("DeviceNotRegistered".equals(errorCode)) {
-                devices.get(index).deactivate();
+                PushDevice device = devices.get(index);
+                device.deactivate();
+                deactivatedDeviceCount++;
+                LOGGER.info(
+                        "Deactivated rejected Expo push device: matchId={}, userId={}, notificationType={}",
+                        data.get("matchId"),
+                        device.getUserId(),
+                        data.get("notificationType"));
             } else {
                 retryableError = errorCode + ": " + String.valueOf(ticket.get("message"));
             }
@@ -306,8 +411,16 @@ public class ExpoPushNotificationSender {
         if (retryableError != null) {
             throw new IllegalStateException("Expo push failed: " + retryableError);
         }
+        return new BatchDeliveryResult(acceptedDeviceCount, deactivatedDeviceCount);
     }
 
-    private record NotificationCopy(String title, String body) {
+    private boolean isLiveMatchNotification(MatchNotificationType notificationType) {
+        return notificationType.name().startsWith("LIVE_MATCH_");
+    }
+
+    record NotificationCopy(String title, String body) {
+    }
+
+    private record BatchDeliveryResult(int acceptedDeviceCount, int deactivatedDeviceCount) {
     }
 }

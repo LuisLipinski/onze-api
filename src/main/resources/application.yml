@@ -13,6 +13,11 @@ spring:
     url: ${DATABASE_URL:jdbc:postgresql://localhost:5432/onze}
     username: ${DATABASE_USERNAME:onze}
     password: ${DATABASE_PASSWORD:onze}
+    hikari:
+      minimum-idle: 0
+      maximum-pool-size: ${DATABASE_MAX_POOL_SIZE:5}
+      idle-timeout: 60000
+      keepalive-time: 0
   jpa:
     open-in-view: false
     hibernate:
@@ -34,6 +39,14 @@ security:
     issuer: ${JWT_ISSUER:onze-api}
     secret: ${JWT_SECRET}
     access-token-ttl: ${JWT_ACCESS_TOKEN_TTL:PT2H}
+  session:
+    refresh-idle-ttl: ${REFRESH_IDLE_TTL:P30D}
+    refresh-absolute-ttl: ${REFRESH_ABSOLUTE_TTL:P90D}
+  login:
+    max-attempts: ${LOGIN_MAX_ATTEMPTS:5}
+    observation-window: ${LOGIN_ATTEMPT_WINDOW:PT15M}
+    initial-block-duration: ${LOGIN_INITIAL_BLOCK_DURATION:PT1M}
+    max-block-duration: ${LOGIN_MAX_BLOCK_DURATION:PT15M}
 
 email:
   resend:
@@ -50,17 +63,25 @@ matches:
   processing:
     delay-ms: ${MATCH_PROCESSING_DELAY_MS:60000}
     initial-delay-ms: ${MATCH_PROCESSING_INITIAL_DELAY_MS:5000}
+    reconciliation-interval: ${MATCH_PROCESSING_RECONCILIATION_INTERVAL:PT6H}
 
 notifications:
   expo:
     enabled: ${EXPO_PUSH_ENABLED:true}
     endpoint: ${EXPO_PUSH_ENDPOINT:https://exp.host/--/api/v2/push/send}
 
+dev:
+  test-data:
+    enabled: ${ONZE_TEST_DATA_ENABLED:false}
+
 management:
   endpoint:
     health:
       probes:
         enabled: true
+      group:
+        readiness:
+          include: readinessState
   endpoints:
     web:
       exposure:

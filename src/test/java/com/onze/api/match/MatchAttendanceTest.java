@@ -15,6 +15,35 @@ class MatchAttendanceTest {
     private static final BigDecimal PAYMENT_AMOUNT = new BigDecimal("20.00");
 
     @Test
+    void shouldReturnRejectedReportToPendingWithoutChangingAttendanceOrCredit() {
+        MatchAttendance attendance = paidAttendance();
+        attendance.reserveCredit(new BigDecimal("5.00"), PAYMENT_AMOUNT, NOW.minusSeconds(120));
+        attendance.reportPayment(NOW.minusSeconds(60));
+        BigDecimal creditBefore = attendance.getCreditAppliedAmount();
+        BigDecimal cashBefore = attendance.getCashAmountDue();
+
+        attendance.rejectPaymentReport();
+
+        assertThat(attendance.getStatus()).isEqualTo(AttendanceStatus.GOING);
+        assertThat(attendance.getPaymentStatus()).isEqualTo(PaymentStatus.PENDING);
+        assertThat(attendance.getPaymentReportedAt()).isNull();
+        assertThat(attendance.getPaymentConfirmedAt()).isNull();
+        assertThat(attendance.getCreditAppliedAmount()).isEqualTo(creditBefore);
+        assertThat(attendance.getCashAmountDue()).isEqualTo(cashBefore);
+        assertThat(attendance.getPaymentSettlementStatus()).isNull();
+        attendance.reportPayment(NOW);
+        assertThat(attendance.getPaymentStatus()).isEqualTo(PaymentStatus.REPORTED);
+    }
+
+    @Test
+    void shouldNotRejectAnAlreadyConfirmedPayment() {
+        MatchAttendance attendance = paidAttendance();
+        attendance.confirmPayment(NOW);
+        assertThatThrownBy(attendance::rejectPaymentReport).isInstanceOf(IllegalStateException.class);
+        assertThat(attendance.getPaymentStatus()).isEqualTo(PaymentStatus.PAID);
+    }
+
+    @Test
     void shouldCancelPendingChargeWhenPlayerLeaves() {
         MatchAttendance attendance = paidAttendance();
 
@@ -175,6 +204,48 @@ class MatchAttendanceTest {
         assertThat(attendance.getPaymentStatus()).isEqualTo(PaymentStatus.CANCELLED);
         assertThat(attendance.getPaymentDeadlineRemovedAt()).isEqualTo(NOW);
         assertThat(attendance.getPaymentSettlementStatus()).isNull();
+    }
+
+    @Test
+    void shouldClearAndRestorePaymentObligationForExemptGoalkeeper() {
+        MatchAttendance attendance = paidAttendance();
+        attendance.setGoalkeeper(true);
+
+        attendance.exemptFromPayment(NOW);
+
+        assertThat(attendance.isGoalkeeper()).isTrue();
+        assertThat(attendance.getPaymentStatus()).isNull();
+        assertThat(attendance.getCashAmountDue()).isEqualByComparingTo(BigDecimal.ZERO);
+        assertThat(attendance.getCreditAppliedAmount()).isEqualByComparingTo(BigDecimal.ZERO);
+
+        attendance.setGoalkeeper(false);
+        attendance.restorePaymentObligation(PAYMENT_AMOUNT);
+
+        assertThat(attendance.getPaymentStatus()).isEqualTo(PaymentStatus.PENDING);
+        assertThat(attendance.getCashAmountDue()).isEqualByComparingTo(PAYMENT_AMOUNT);
+    }
+
+    @Test
+    void shouldRejectExemptionAfterCashPaymentWasReportedOrConfirmed() {
+        MatchAttendance reported = paidAttendance();
+        reported.reportPayment(NOW.minusSeconds(60));
+        assertThatThrownBy(() -> reported.exemptFromPayment(NOW))
+                .isInstanceOf(IllegalStateException.class);
+
+        MatchAttendance confirmed = paidAttendance();
+        confirmed.confirmPayment(NOW.minusSeconds(60));
+        assertThatThrownBy(() -> confirmed.exemptFromPayment(NOW))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void shouldClearGoalkeeperRoleWhenPlayerLeavesTheMatch() {
+        MatchAttendance attendance = paidAttendance();
+        attendance.setGoalkeeper(true);
+
+        attendance.changeStatus(AttendanceStatus.NOT_GOING, PAYMENT_AMOUNT, NOW);
+
+        assertThat(attendance.isGoalkeeper()).isFalse();
     }
 
     private MatchAttendance paidAttendance() {

@@ -6,6 +6,7 @@ import java.util.UUID;
 
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
+import jakarta.persistence.EntityListeners;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
 import jakarta.persistence.GeneratedValue;
@@ -17,6 +18,7 @@ import jakarta.persistence.Table;
 import jakarta.persistence.UniqueConstraint;
 
 @Entity
+@EntityListeners(BackgroundWorkEntityListener.class)
 @Table(
         name = "match_attendances",
         uniqueConstraints = @UniqueConstraint(
@@ -34,9 +36,18 @@ public class MatchAttendance {
     @Column(name = "user_id", nullable = false)
     private UUID userId;
 
+    @Column(name = "is_goalkeeper", nullable = false)
+    private boolean goalkeeper;
+
     @Enumerated(EnumType.STRING)
     @Column(nullable = false, length = 24)
     private AttendanceStatus status;
+
+    @Column(name = "waitlist_joined_at")
+    private Instant waitlistJoinedAt;
+
+    @Column(name = "waitlist_order")
+    private Long waitlistOrder;
 
     @Enumerated(EnumType.STRING)
     @Column(name = "payment_status", length = 24)
@@ -140,6 +151,34 @@ public class MatchAttendance {
         return status;
     }
 
+    public Instant getWaitlistJoinedAt() { return waitlistJoinedAt; }
+
+    public Long getWaitlistOrder() { return waitlistOrder; }
+
+    public void joinWaitlist(Instant now, long order) {
+        if (status == AttendanceStatus.WAITLISTED) return;
+        if (hasRecordedCashPayment() || hasActiveCredit()) {
+            throw new IllegalStateException("A financial obligation must be resolved before waiting");
+        }
+        status = AttendanceStatus.WAITLISTED;
+        goalkeeper = false;
+        waitlistJoinedAt = now;
+        waitlistOrder = order;
+        paymentStatus = null;
+        cashAmountDue = BigDecimal.ZERO;
+        cashPaidAmount = BigDecimal.ZERO;
+        creditAppliedAmount = BigDecimal.ZERO;
+        creditConsumedAt = null;
+        creditReturnedAt = null;
+        paymentReportedAt = null;
+        paymentConfirmedAt = null;
+        paymentDeadlineRemovedAt = null;
+    }
+
+    public boolean isGoalkeeper() {
+        return goalkeeper;
+    }
+
     public Instant getCreatedAt() {
         return createdAt;
     }
@@ -232,6 +271,52 @@ public class MatchAttendance {
         return creditAppliedAmount.signum() > 0 && creditReturnedAt == null;
     }
 
+    public boolean hasRecordedCashPayment() {
+        return paymentStatus == PaymentStatus.REPORTED || cashPaidAmount.signum() > 0;
+    }
+
+    public void setGoalkeeper(boolean goalkeeper) {
+        this.goalkeeper = goalkeeper;
+    }
+
+    public void exemptFromPayment(Instant now) {
+        if (hasRecordedCashPayment()) {
+            throw new IllegalStateException("A cash payment has already been recorded");
+        }
+        if (creditAppliedAmount.signum() > 0 && creditReturnedAt == null) {
+            creditReturnedAt = now;
+        }
+        creditAppliedAmount = BigDecimal.ZERO;
+        cashAmountDue = BigDecimal.ZERO;
+        cashPaidAmount = BigDecimal.ZERO;
+        creditConsumedAt = null;
+        paymentStatus = null;
+        paymentReportedAt = null;
+        paymentConfirmedAt = null;
+        paymentSettlementStatus = null;
+        paymentSettlementRequestedAt = null;
+        paymentSettlementResolvedAt = null;
+        paymentDeadlineRemovedAt = null;
+    }
+
+    public void restorePaymentObligation(BigDecimal paymentAmount) {
+        if (paymentAmount == null || paymentAmount.signum() <= 0) {
+            throw new IllegalArgumentException("Payment amount must be positive");
+        }
+        creditAppliedAmount = BigDecimal.ZERO;
+        cashAmountDue = paymentAmount;
+        cashPaidAmount = BigDecimal.ZERO;
+        creditConsumedAt = null;
+        creditReturnedAt = null;
+        paymentStatus = PaymentStatus.PENDING;
+        paymentReportedAt = null;
+        paymentConfirmedAt = null;
+        paymentSettlementStatus = null;
+        paymentSettlementRequestedAt = null;
+        paymentSettlementResolvedAt = null;
+        paymentDeadlineRemovedAt = null;
+    }
+
     public boolean isCreditConsumed() {
         return hasActiveCredit() && creditConsumedAt != null;
     }
@@ -239,8 +324,14 @@ public class MatchAttendance {
     public void changeStatus(AttendanceStatus status, BigDecimal paymentAmount, Instant now) {
         AttendanceStatus previousStatus = this.status;
         this.status = status;
+        if (status != AttendanceStatus.WAITLISTED) {
+            waitlistJoinedAt = null;
+            waitlistOrder = null;
+        }
         if (status == AttendanceStatus.GOING) {
             paymentDeadlineRemovedAt = null;
+        } else if (status == AttendanceStatus.NOT_GOING) {
+            goalkeeper = false;
         }
         if (paymentAmount == null || previousStatus == status) {
             return;
@@ -308,6 +399,15 @@ public class MatchAttendance {
         paymentStatus = PaymentStatus.PAID;
         cashPaidAmount = cashAmountDue;
         paymentConfirmedAt = now;
+    }
+
+    public void rejectPaymentReport() {
+        if (paymentStatus != PaymentStatus.REPORTED) {
+            throw new IllegalStateException("Payment report is not awaiting review");
+        }
+        paymentStatus = PaymentStatus.PENDING;
+        paymentReportedAt = null;
+        paymentConfirmedAt = null;
     }
 
     public void resolveSettlement(
