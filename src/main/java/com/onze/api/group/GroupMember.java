@@ -10,6 +10,9 @@ import java.util.UUID;
 
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
+import jakarta.persistence.EntityListeners;
+
+import com.onze.api.match.BackgroundWorkEntityListener;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
 import jakarta.persistence.GeneratedValue;
@@ -24,6 +27,7 @@ import jakarta.persistence.FetchType;
 import jakarta.persistence.JoinColumn;
 
 @Entity
+@EntityListeners(BackgroundWorkEntityListener.class)
 @Table(
         name = "group_members",
         uniqueConstraints = @UniqueConstraint(

@@ -8,6 +8,9 @@ import com.onze.api.match.MatchNotificationStatus;
 
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
+import jakarta.persistence.EntityListeners;
+
+import com.onze.api.match.BackgroundWorkEntityListener;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
 import jakarta.persistence.GeneratedValue;
@@ -16,6 +19,7 @@ import jakarta.persistence.Id;
 import jakarta.persistence.Table;
 
 @Entity
+@EntityListeners(BackgroundWorkEntityListener.class)
 @Table(name = "group_deletion_notices")
 public class GroupDeletionNotice {
 

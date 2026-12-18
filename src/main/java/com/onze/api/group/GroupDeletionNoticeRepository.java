@@ -11,8 +11,13 @@ import jakarta.persistence.LockModeType;
 
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Lock;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 
 public interface GroupDeletionNoticeRepository extends JpaRepository<GroupDeletionNotice, UUID> {
+
+    @Query("select min(notice.nextPushAttemptAt) from GroupDeletionNotice notice where notice.pushStatus = :status")
+    Instant findNextPendingAttempt(@Param("status") MatchNotificationStatus status);
 
     List<GroupDeletionNotice> findTop50ByRecipientUserIdAndAcknowledgedAtIsNullOrderByCreatedAtAsc(
             UUID recipientUserId);

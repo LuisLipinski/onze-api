@@ -6,8 +6,13 @@ import java.util.Collection;
 import java.util.UUID;
 
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 
 public interface MatchNotificationJobRepository extends JpaRepository<MatchNotificationJob, UUID> {
+
+    @Query("select min(job.nextAttemptAt) from MatchNotificationJob job where job.status = :status")
+    Instant findNextPendingAttempt(@Param("status") MatchNotificationStatus status);
 
     boolean existsByDeduplicationKey(String deduplicationKey);
 
