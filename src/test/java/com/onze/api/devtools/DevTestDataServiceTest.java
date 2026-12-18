@@ -122,6 +122,25 @@ class DevTestDataServiceTest {
     }
 
     @Test
+    void generationPreservesArtificialPlayersAlreadyAssignedToAnotherGame() {
+        when(assignments.findParticipantIdsAssignedOutsideMatch(
+                TeamParticipantType.MEMBER, List.of(testUserId), matchId))
+                .thenReturn(List.of(testUserId));
+        service.generate(adminId.toString(), matchId, 0);
+        org.mockito.Mockito.verify(users, org.mockito.Mockito.never()).deleteAllInBatch(any());
+        org.mockito.Mockito.verify(assignments, org.mockito.Mockito.never())
+                .deleteAllByParticipantTypeAndParticipantIdIn(any(), any());
+    }
+
+    @Test
+    void generationCannotReplacePlayersOfAGameAlreadyInProgress() {
+        when(match.getStatus()).thenReturn(MatchStatus.IN_PROGRESS);
+        org.junit.jupiter.api.Assertions.assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> service.generate(adminId.toString(), matchId, 14));
+        org.mockito.Mockito.verify(users, org.mockito.Mockito.never()).deleteAllInBatch(any());
+    }
+
+    @Test
     void addingArtificialPrimaryGoalkeeperMarksTheEffectiveMatchRole() {
         when(capacity.occupiedSpots(matchId)).thenReturn(0L);
         when(attendances.findByMatchIdAndUserId(matchId, testUserId)).thenReturn(Optional.empty());

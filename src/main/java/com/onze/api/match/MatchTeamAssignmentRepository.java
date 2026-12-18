@@ -23,6 +23,14 @@ public interface MatchTeamAssignmentRepository extends JpaRepository<MatchTeamAs
     @Query("delete from MatchTeamAssignment assignment where assignment.matchId = :matchId")
     void deleteAllByMatchId(@Param("matchId") UUID matchId);
 
+    @Query("select distinct assignment.participantId from MatchTeamAssignment assignment "
+            + "where assignment.participantType = :type and assignment.participantId in :participantIds "
+            + "and assignment.matchId <> :matchId")
+    List<UUID> findParticipantIdsAssignedOutsideMatch(
+            @Param("type") TeamParticipantType type,
+            @Param("participantIds") Collection<UUID> participantIds,
+            @Param("matchId") UUID matchId);
+
     @Modifying(flushAutomatically = true)
     @Query("delete from MatchTeamAssignment assignment where assignment.participantType = :type and assignment.participantId in :participantIds")
     void deleteAllByParticipantTypeAndParticipantIdIn(
