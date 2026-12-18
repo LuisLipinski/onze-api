@@ -94,6 +94,8 @@ class DevTestDataServiceTest {
         when(testUser.getDisplayName()).thenReturn("Teste 01");
         when(members.findAllByGroupIdOrderByCreatedAtAsc(groupId)).thenReturn(List.of(testMember));
         when(users.findById(testUserId)).thenReturn(Optional.of(testUser));
+        when(attendances.findAllByMatchIdOrderByCreatedAtAsc(matchId)).thenReturn(List.of(
+                new MatchAttendance(matchId, testUserId, com.onze.api.match.AttendanceStatus.PENDING, null)));
     }
 
     @Test

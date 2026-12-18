@@ -117,6 +117,9 @@ public class MatchTeamService {
         }
 
         List<Participant> participants = participants(match);
+        MatchPlayerAvailability.requireAvailable(matchId, participants.stream()
+                .filter(player -> player.type() == TeamParticipantType.MEMBER).map(Participant::id).toList(),
+                userRepository, assignmentRepository);
         if (!minimumPlayersSatisfied(match, participants.size())) {
             throw new MinimumPlayersNotReachedException(
                     match.getMinimumPlayers() - participants.size());

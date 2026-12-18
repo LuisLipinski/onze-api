@@ -7,6 +7,7 @@ import java.util.UUID;
 
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 
 public interface MatchAttendanceRepository extends JpaRepository<MatchAttendance, UUID> {
     List<MatchAttendance> findAllByMatchIdInAndStatusOrderByMatchIdAscCreatedAtAsc(
@@ -16,6 +17,13 @@ public interface MatchAttendanceRepository extends JpaRepository<MatchAttendance
     List<MatchAttendance> findAllByMatchIdOrderByCreatedAtAsc(UUID matchId);
 
     Optional<MatchAttendance> findByMatchIdAndUserId(UUID matchId, UUID userId);
+
+    void deleteAllByMatchIdAndUserIdIn(UUID matchId, Collection<UUID> userIds);
+
+    @Query("select distinct attendance.userId from MatchAttendance attendance "
+            + "where attendance.userId in :userIds and attendance.matchId <> :matchId")
+    List<UUID> findUserIdsInOtherMatches(@Param("userIds") Collection<UUID> userIds,
+            @Param("matchId") UUID matchId);
 
     List<MatchAttendance> findAllByPaymentSettlementStatusIn(
             Collection<PaymentSettlementStatus> statuses);

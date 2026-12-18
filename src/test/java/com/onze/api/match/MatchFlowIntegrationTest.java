@@ -1904,6 +1904,11 @@ class MatchFlowIntegrationTest extends IntegrationTestSupport {
         MatchResponse second = createConcurrentMatch(owner, group.id(), "Segundo jogo");
         populateTestPlayers(owner, second);
         var secondTeams = generateAndStartConcurrentMatch(owner, second);
+        var firstIds = firstTeams.path("teams").valueStream().flatMap(team -> team.path("assignments").valueStream())
+                .map(player -> player.path("participantId").asText()).toList();
+        var secondIds = secondTeams.path("teams").valueStream().flatMap(team -> team.path("assignments").valueStream())
+                .map(player -> player.path("participantId").asText()).toList();
+        assertThat(secondIds).doesNotContainAnyElementsOf(firstIds);
 
         assertConcurrentGoalIsIsolated(owner, first, second, scorer.path("id").asText());
         assertThat(jdbcTemplate.queryForObject(
@@ -1914,13 +1919,100 @@ class MatchFlowIntegrationTest extends IntegrationTestSupport {
     }
 
     @Test
-    void shouldKeepTheSameMembersLineupsSeparateAcrossTwoGamesInProgress() throws Exception {
+    void shouldKeepDifferentMembersLineupsSeparateAcrossTwoGamesInProgress() throws Exception {
         AuthResponse owner = register("concurrent-owner@onze.test", "Principal");
         GroupResponse group = createGroup(owner, "Mesmos membros em dois jogos");
+        List<AuthResponse> players = concurrentPlayers(owner, group, 8);
+        MatchResponse first = createConcurrentMatch(owner, group.id(), "Membros - primeiro");
+        for (AuthResponse player : players.subList(0, 4)) confirmAttendance(first.id(), player, "GOING").andExpect(status().isOk());
+        var firstTeams = generateAndStartConcurrentMatch(owner, first);
+        var scorer = firstTeams.path("teams").get(0).path("assignments").get(0);
+
+        MatchResponse second = createConcurrentMatch(owner, group.id(), "Membros - segundo");
+        for (AuthResponse player : players.subList(4, 8)) confirmAttendance(second.id(), player, "GOING").andExpect(status().isOk());
+        generateAndStartConcurrentMatch(owner, second);
+
+        assertConcurrentGoalIsIsolated(owner, first, second, scorer.path("id").asText());
+        assertThat(jdbcTemplate.queryForObject(
+                "select count(*) from match_team_assignments where match_id = ?", Integer.class, first.id()))
+                .isEqualTo(4);
+    }
+
+    @Test
+    void shouldExplainBusyPlayersBeforeGenerationAndRecheckCachedLineupsOnStart() throws Exception {
+        AuthResponse owner = register("busy-owner@onze.test", "Principal ocupado");
+        GroupResponse group = createGroup(owner, "Jogadores ocupados");
+        List<AuthResponse> players = concurrentPlayers(owner, group, 4);
+        MatchResponse first = createConcurrentMatch(owner, group.id(), "Primeiro");
+        MatchResponse second = createConcurrentMatch(owner, group.id(), "Segundo");
+        for (AuthResponse player : players) {
+            confirmAttendance(first.id(), player, "GOING").andExpect(status().isOk());
+            confirmAttendance(second.id(), player, "GOING").andExpect(status().isOk());
+        }
+        // Both lineups may be prepared while neither game has started.
+        mockMvc.perform(post("/api/matches/{id}/teams/generate", second.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner))).andExpect(status().isOk());
+        var firstTeams = generateAndStartConcurrentMatch(owner, first);
+        for (String operation : List.of("/teams/generate", "/live/start")) {
+            var action = operation.endsWith("generate")
+                    ? post("/api/matches/" + second.id() + operation)
+                    : put("/api/matches/" + second.id() + operation);
+            mockMvc.perform(action.header(HttpHeaders.AUTHORIZATION, bearer(owner)))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.code").value("PLAYER_ALREADY_IN_LIVE_MATCH"))
+                    .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.containsString("Principal ocupado")));
+        }
+        String scorer = firstTeams.path("teams").get(0).path("assignments").get(0).path("id").asText();
+        mockMvc.perform(post("/api/matches/{id}/live/goals", first.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner)).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"scorerAssignmentId\":\"" + scorer + "\",\"penalty\":false}"))
+                .andExpect(status().isCreated());
+        jdbcTemplate.update("update match_periods set started_at = now() - interval '21 minutes' where match_id = ?", first.id());
+        mockMvc.perform(put("/api/matches/{id}/live/period/finish", first.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner))).andExpect(status().isOk());
+        mockMvc.perform(put("/api/matches/{id}/live/start", second.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("IN_PROGRESS"));
+    }
+
+    @Test
+    void simultaneousStartsCannotPutTheSamePlayersInTwoLiveGames() throws Exception {
+        AuthResponse owner = register("race-owner@onze.test", "Principal concorrente");
+        GroupResponse group = createGroup(owner, "Inícios concorrentes");
+        List<AuthResponse> players = concurrentPlayers(owner, group, 4);
+        List<UUID> games = new java.util.ArrayList<>();
+        for (int index = 0; index < 2; index++) {
+            MatchResponse match = createConcurrentMatch(owner, group.id(), "Jogo " + index);
+            games.add(match.id());
+            for (AuthResponse player : players) confirmAttendance(match.id(), player, "GOING").andExpect(status().isOk());
+            mockMvc.perform(post("/api/matches/{id}/teams/generate", match.id())
+                            .header(HttpHeaders.AUTHORIZATION, bearer(owner))).andExpect(status().isOk());
+        }
+        var executor = java.util.concurrent.Executors.newFixedThreadPool(2);
+        var gate = new java.util.concurrent.CountDownLatch(1);
+        try {
+            var tasks = games.stream().map(id -> executor.submit(() -> {
+                gate.await();
+                return mockMvc.perform(put("/api/matches/{id}/live/start", id)
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner))).andReturn().getResponse().getStatus();
+            })).toList();
+            gate.countDown();
+            assertThat(List.of(tasks.get(0).get(20, java.util.concurrent.TimeUnit.SECONDS),
+                    tasks.get(1).get(20, java.util.concurrent.TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(200, 409);
+        } finally {
+            executor.shutdownNow();
+        }
+        assertThat(jdbcTemplate.queryForObject(
+                "select count(*) from football_matches where group_id = ? and status = 'IN_PROGRESS'",
+                Integer.class, group.id())).isEqualTo(1);
+    }
+
+    private List<AuthResponse> concurrentPlayers(AuthResponse owner, GroupResponse group, int count) throws Exception {
         String invite = createInvite(owner, group.id()).code();
         List<AuthResponse> players = new java.util.ArrayList<>();
         players.add(owner);
-        for (int index = 1; index < 4; index++) {
+        for (int index = 1; index < count; index++) {
             AuthResponse player = register("concurrent-member-" + index + "@onze.test", "Jogador " + index);
             join(player, invite);
             players.add(player);
@@ -1929,24 +2021,11 @@ class MatchFlowIntegrationTest extends IntegrationTestSupport {
             mockMvc.perform(put("/api/groups/{id}/members/me/sports-profile", group.id())
                             .header(HttpHeaders.AUTHORIZATION, bearer(players.get(index)))
                             .contentType(MediaType.APPLICATION_JSON)
-                            .content("""
-                                    {"primaryPosition":"%s","dominantFoot":"RIGHT","canPlayGoalkeeper":false}
-                                    """.formatted(index < 2 ? "GOALKEEPER" : "MIDFIELDER")))
+                            .content("{\"primaryPosition\":\"" + (index % 4 < 2 ? "GOALKEEPER" : "MIDFIELDER")
+                                    + "\",\"dominantFoot\":\"RIGHT\",\"canPlayGoalkeeper\":false}"))
                     .andExpect(status().isOk());
         }
-        MatchResponse first = createConcurrentMatch(owner, group.id(), "Membros - primeiro");
-        for (AuthResponse player : players) confirmAttendance(first.id(), player, "GOING").andExpect(status().isOk());
-        var firstTeams = generateAndStartConcurrentMatch(owner, first);
-        var scorer = firstTeams.path("teams").get(0).path("assignments").get(0);
-
-        MatchResponse second = createConcurrentMatch(owner, group.id(), "Membros - segundo");
-        for (AuthResponse player : players) confirmAttendance(second.id(), player, "GOING").andExpect(status().isOk());
-        generateAndStartConcurrentMatch(owner, second);
-
-        assertConcurrentGoalIsIsolated(owner, first, second, scorer.path("id").asText());
-        assertThat(jdbcTemplate.queryForObject(
-                "select count(*) from match_team_assignments where match_id = ?", Integer.class, first.id()))
-                .isEqualTo(players.size());
+        return players;
     }
 
     private MatchResponse createConcurrentMatch(AuthResponse owner, UUID groupId, String venue) throws Exception {
