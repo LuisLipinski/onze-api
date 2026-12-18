@@ -1891,6 +1891,124 @@ class MatchFlowIntegrationTest extends IntegrationTestSupport {
     }
 
     @Test
+    void shouldKeepTheFirstGamePlayableWhenTestPlayersAreGeneratedForAnotherGameInTheSameGroup()
+            throws Exception {
+        AuthResponse owner = register("concurrent-test-owner@onze.test", "Principal");
+        GroupResponse group = createGroup(owner, "Duas partidas simultâneas");
+        MatchResponse first = createConcurrentMatch(owner, group.id(), "Primeiro jogo");
+        populateTestPlayers(owner, first);
+        var firstTeams = generateAndStartConcurrentMatch(owner, first);
+        var scorer = firstTeams.path("teams").get(0).path("assignments").get(0);
+
+        // Regenerate the group's test pool only AFTER the first lineup is in use.
+        MatchResponse second = createConcurrentMatch(owner, group.id(), "Segundo jogo");
+        populateTestPlayers(owner, second);
+        var secondTeams = generateAndStartConcurrentMatch(owner, second);
+
+        assertConcurrentGoalIsIsolated(owner, first, second, scorer.path("id").asText());
+        assertThat(jdbcTemplate.queryForObject(
+                "select count(*) from match_team_assignments where match_id = ?", Integer.class, first.id()))
+                .isEqualTo(14);
+        assertThat(secondTeams.path("teams").get(0).path("assignments").get(0).path("id").asText())
+                .isNotEqualTo(scorer.path("id").asText());
+    }
+
+    @Test
+    void shouldKeepTheSameMembersLineupsSeparateAcrossTwoGamesInProgress() throws Exception {
+        AuthResponse owner = register("concurrent-owner@onze.test", "Principal");
+        GroupResponse group = createGroup(owner, "Mesmos membros em dois jogos");
+        String invite = createInvite(owner, group.id()).code();
+        List<AuthResponse> players = new java.util.ArrayList<>();
+        players.add(owner);
+        for (int index = 1; index < 4; index++) {
+            AuthResponse player = register("concurrent-member-" + index + "@onze.test", "Jogador " + index);
+            join(player, invite);
+            players.add(player);
+        }
+        for (int index = 0; index < players.size(); index++) {
+            mockMvc.perform(put("/api/groups/{id}/members/me/sports-profile", group.id())
+                            .header(HttpHeaders.AUTHORIZATION, bearer(players.get(index)))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"primaryPosition":"%s","dominantFoot":"RIGHT","canPlayGoalkeeper":false}
+                                    """.formatted(index < 2 ? "GOALKEEPER" : "MIDFIELDER")))
+                    .andExpect(status().isOk());
+        }
+        MatchResponse first = createConcurrentMatch(owner, group.id(), "Membros - primeiro");
+        for (AuthResponse player : players) confirmAttendance(first.id(), player, "GOING").andExpect(status().isOk());
+        var firstTeams = generateAndStartConcurrentMatch(owner, first);
+        var scorer = firstTeams.path("teams").get(0).path("assignments").get(0);
+
+        MatchResponse second = createConcurrentMatch(owner, group.id(), "Membros - segundo");
+        for (AuthResponse player : players) confirmAttendance(second.id(), player, "GOING").andExpect(status().isOk());
+        generateAndStartConcurrentMatch(owner, second);
+
+        assertConcurrentGoalIsIsolated(owner, first, second, scorer.path("id").asText());
+        assertThat(jdbcTemplate.queryForObject(
+                "select count(*) from match_team_assignments where match_id = ?", Integer.class, first.id()))
+                .isEqualTo(players.size());
+    }
+
+    private MatchResponse createConcurrentMatch(AuthResponse owner, UUID groupId, String venue) throws Exception {
+        var result = mockMvc.perform(post("/api/groups/{groupId}/matches", groupId)
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(timedMatchBody(LocalDate.now(SAO_PAULO).plusDays(3), false, false)
+                                .replace("\"periodDurationMinutes\": 1", "\"periodDurationMinutes\": 20")
+                                .replace("Arena Onze", venue)))
+                .andExpect(status().isCreated()).andReturn();
+        return jsonMapper.readValue(result.getResponse().getContentAsString(), MatchResponse.class);
+    }
+
+    private void populateTestPlayers(AuthResponse owner, MatchResponse match) throws Exception {
+        String path = "/api/dev/test-data/matches/" + match.id();
+        mockMvc.perform(post(path + "/generate")
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner))
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"count\":14}"))
+                .andExpect(status().isOk());
+        mockMvc.perform(post(path + "/attendance").header(HttpHeaders.AUTHORIZATION, bearer(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.occupiedSpots").value(14));
+    }
+
+    private tools.jackson.databind.JsonNode generateAndStartConcurrentMatch(AuthResponse owner, MatchResponse match)
+            throws Exception {
+        var generated = mockMvc.perform(post("/api/matches/{id}/teams/generate", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.teams.length()").value(2)).andReturn();
+        var teams = jsonMapper.readTree(generated.getResponse().getContentAsString());
+        mockMvc.perform(put("/api/matches/{id}/live/start", match.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("IN_PROGRESS"));
+        return teams;
+    }
+
+    private void assertConcurrentGoalIsIsolated(
+            AuthResponse owner, MatchResponse first, MatchResponse second, String scorerId) throws Exception {
+        mockMvc.perform(get("/api/matches/{id}/live", first.id()).header(HttpHeaders.AUTHORIZATION, bearer(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("IN_PROGRESS"));
+        mockMvc.perform(get("/api/matches/{id}/live", second.id()).header(HttpHeaders.AUTHORIZATION, bearer(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("IN_PROGRESS"));
+        mockMvc.perform(post("/api/matches/{id}/live/goals", first.id())
+                        .header(HttpHeaders.AUTHORIZATION, bearer(owner))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"scorerAssignmentId\":\"" + scorerId + "\",\"penalty\":false}"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.event.matchId").value(first.id().toString()))
+                .andExpect(jsonPath("$.event.scorerAssignmentId").value(scorerId))
+                .andExpect(jsonPath("$.liveMatch.scores[0].score").value(1))
+                .andExpect(jsonPath("$.liveMatch.goalEvents.length()").value(1));
+        mockMvc.perform(get("/api/matches/{id}/live", first.id()).header(HttpHeaders.AUTHORIZATION, bearer(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("IN_PROGRESS"))
+                .andExpect(jsonPath("$.scores[0].score").value(1))
+                .andExpect(jsonPath("$.goalEvents[0].scorerAssignmentId").value(scorerId));
+        mockMvc.perform(get("/api/matches/{id}/live", second.id()).header(HttpHeaders.AUTHORIZATION, bearer(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("IN_PROGRESS"))
+                .andExpect(jsonPath("$.scores[0].score").value(0))
+                .andExpect(jsonPath("$.scores[1].score").value(0))
+                .andExpect(jsonPath("$.goalEvents.length()").value(0));
+    }
+
+    @Test
     void testPlayerScenariosCanReplacePersistedRatingsRepeatedly() throws Exception {
         AuthResponse owner = register("scenario-owner@onze.test", "Scenario owner");
         GroupResponse group = createGroup(owner, "Repeated test scenarios");

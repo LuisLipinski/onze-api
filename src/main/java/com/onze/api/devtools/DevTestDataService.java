@@ -111,10 +111,18 @@ public class DevTestDataService {
         int reused = 0;
         int idealPlayers = idealPlayers(match);
 
-        removeExistingTestPlayers(match.getGroupId());
+        if (match.getStatus() != MatchStatus.SCHEDULED) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "O jogo não está agendado.");
+        }
+        List<TestMember> preserved = removeUnusedTestPlayers(match.getGroupId(), matchId);
 
         for (int number = 1; number <= requestedCount; number++) {
             String email = testEmail(match.getGroupId(), number);
+            if (preserved.stream().anyMatch(existing -> existing.user().getEmail().equals(email))) {
+                // A lineup is a match snapshot. Replacing this account would erase another game's player.
+                reused++;
+                continue;
+            }
             User user = userRepository.save(new User(
                     email,
                     passwordEncoder.encode(UUID.randomUUID().toString()),
@@ -266,14 +274,21 @@ public class DevTestDataService {
                 .toList());
     }
 
-    private void removeExistingTestPlayers(UUID groupId) {
+    private List<TestMember> removeUnusedTestPlayers(UUID groupId, UUID matchId) {
         List<TestMember> existing = testMembers(groupId);
-        if (existing.isEmpty()) return;
+        if (existing.isEmpty()) return List.of();
         List<UUID> userIds = existing.stream().map(item -> item.user().getId()).toList();
-        teamAssignmentRepository.deleteAllByParticipantTypeAndParticipantIdIn(
-                TeamParticipantType.MEMBER, userIds);
-        userRepository.deleteAllInBatch(existing.stream().map(TestMember::user).toList());
-        userRepository.flush();
+        Set<UUID> referenced = new HashSet<>(teamAssignmentRepository.findParticipantIdsAssignedOutsideMatch(
+                TeamParticipantType.MEMBER, userIds, matchId));
+        List<User> unused = existing.stream().map(TestMember::user)
+                .filter(user -> !referenced.contains(user.getId())).toList();
+        if (!unused.isEmpty()) {
+            teamAssignmentRepository.deleteAllByParticipantTypeAndParticipantIdIn(
+                    TeamParticipantType.MEMBER, unused.stream().map(User::getId).toList());
+            userRepository.deleteAllInBatch(unused);
+            userRepository.flush();
+        }
+        return existing.stream().filter(item -> referenced.contains(item.user().getId())).toList();
     }
 
     private int idealPlayers(FootballMatch match) {
